@@ -119,6 +119,30 @@ export class OnDemandLeader {
     }
   }
 
+  async markBarrierRunning(
+    occurrenceToken: string,
+    envelopedPrompt: string,
+    startedAt: number = this.#now(),
+  ): Promise<boolean> {
+    if (!this.isLeader) return false;
+    await this.#store.markRunning({
+      ...(this.#lease === undefined ? {} : { leaseToken: this.#lease.token }),
+      owner: this.#owner,
+      occurrenceToken,
+      envelopedPrompt,
+      startedAt,
+    });
+    return true;
+  }
+
+  async clearSettledBarrier(occurrenceToken: string, envelopedPrompt: string): Promise<void> {
+    await this.#store.clearBarrier(occurrenceToken, {
+      kind: "settled-event",
+      owner: this.#owner,
+      envelopedPrompt,
+    });
+  }
+
   async release(): Promise<void> {
     const token = this.#lease?.token;
     if (token !== undefined) await this.#store.releaseLease(token);

@@ -256,7 +256,12 @@ export class FileTaskRepository implements TaskRepository {
     return this.#mutate((document) => {
       const index = document.jobs.findIndex((job) => job.id === id && this.#belongsToSession(job));
       const found = index < 0 ? undefined : document.jobs[index];
-      if (found === undefined || found.state !== "scheduled" || found.nextRunAt > claimTime) {
+      if (
+        found === undefined ||
+        found.state !== "scheduled" ||
+        (found.nextRunAt > claimTime &&
+          !(found.kind === "cron" && found.recurring && found.expiresAt <= claimTime))
+      ) {
         return { changed: false, jobs: document.jobs, value: undefined };
       }
 

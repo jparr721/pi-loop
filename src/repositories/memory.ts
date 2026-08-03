@@ -88,7 +88,12 @@ export class MemoryTaskRepository implements TaskRepository {
   claimDue(claimTime: number, id: string): Promise<ClaimResult> {
     return this.#mutate(() => {
       const found = this.#jobs.get(id);
-      if (found === undefined || found.state !== "scheduled" || found.nextRunAt > claimTime) {
+      if (
+        found === undefined ||
+        found.state !== "scheduled" ||
+        (found.nextRunAt > claimTime &&
+          !(found.kind === "cron" && found.recurring && found.expiresAt <= claimTime))
+      ) {
         return undefined;
       }
 
