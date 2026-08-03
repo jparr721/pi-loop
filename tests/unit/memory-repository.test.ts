@@ -64,21 +64,39 @@ describe("MemoryTaskRepository", () => {
     const first = await store.get(input.id);
     expect(first?.prompt).toBe("Run the task");
     if (first) first.prompt = "mutated after get";
+    expect((await store.get(input.id))?.prompt).toBe("Run the task");
+
     const listed = await store.list();
     const listedJob = listed[0];
     expect(listedJob).toBeDefined();
     if (listedJob) listedJob.prompt = "mutated after list";
+    expect((await store.get(input.id))?.prompt).toBe("Run the task");
+
+    await expect(
+      store.update(input.id, (current) => {
+        current.prompt = "mutated by throwing update";
+        throw new Error("update failed");
+      }),
+    ).rejects.toThrow("update failed");
+    expect((await store.get(input.id))?.prompt).toBe("Run the task");
 
     const updated = await store.update(input.id, (current) => {
       current.prompt = "mutated update input";
       return { ...current, prompt: "updated" };
     });
     if (updated) updated.prompt = "mutated update result";
+    expect((await store.get(input.id))?.prompt).toBe("updated");
 
     const claimed = await store.claimDue(1_000, input.id);
-    if (claimed) claimed.claimedJob.prompt = "mutated claim result";
-    expect((await store.get(input.id))?.prompt).toBe("persisted");
-    expect((await store.get(input.id))?.durable).toBe(false);
+    if (claimed) {
+      claimed.claimedJob.prompt = "mutated claimed job";
+      if (claimed.persistedJob) claimed.persistedJob.prompt = "mutated persisted job";
+    }
+    expect(await store.get(input.id)).toMatchObject({
+      prompt: "persisted",
+      nextRunAt: 2_000,
+      durable: false,
+    });
   });
 
   it("enforces the 50-job runtime limit under concurrent creates", async () => {
