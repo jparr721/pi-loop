@@ -23,7 +23,7 @@ export interface TaskRepository {
     mutate: (job: SchedulerJob) => SchedulerJob | null,
   ): Promise<SchedulerJob | undefined>;
   delete(id: string): Promise<boolean>;
-  claimDue(now: number, id: string): Promise<ClaimResult>;
+  claimDue(now: number, id: string, expectedJob: SchedulerJob): Promise<ClaimResult>;
 }
 
 export class RepositoryConflictError extends Error {

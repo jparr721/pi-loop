@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { SchedulerJob } from "../domain/types.js";
 import {
   type AdvanceJob,
@@ -85,11 +86,13 @@ export class MemoryTaskRepository implements TaskRepository {
     return this.#mutate(() => this.#jobs.delete(id));
   }
 
-  claimDue(claimTime: number, id: string): Promise<ClaimResult> {
+  claimDue(claimTime: number, id: string, expectedJob: SchedulerJob): Promise<ClaimResult> {
+    const expectedSnapshot = structuredClone(expectedJob);
     return this.#mutate(() => {
       const found = this.#jobs.get(id);
       if (
         found === undefined ||
+        !isDeepStrictEqual(toView(found), expectedSnapshot) ||
         found.state !== "scheduled" ||
         (found.nextRunAt > claimTime &&
           !(found.kind === "cron" && found.recurring && found.expiresAt <= claimTime))

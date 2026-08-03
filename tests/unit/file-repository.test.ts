@@ -353,12 +353,31 @@ describe("FileTaskRepository durable transactions", () => {
     expect(
       await paths.repository.update("00000001", (job) => ({ ...job, prompt: "updated" })),
     ).toMatchObject({ prompt: "updated", durable: true });
-    expect(await paths.repository.claimDue(999, "00000001")).toBeUndefined();
-    expect(await paths.repository.claimDue(1_000, "00000001")).toMatchObject({
+    const claimSnapshot = await paths.repository.get("00000001");
+    if (claimSnapshot === undefined) throw new Error("expected claim snapshot");
+    expect(await paths.repository.claimDue(999, "00000001", claimSnapshot)).toBeUndefined();
+    expect(await paths.repository.claimDue(1_000, "00000001", claimSnapshot)).toMatchObject({
       claimedJob: { id: "00000001", runCount: 1 },
     });
     expect(await paths.repository.get("00000001")).toBeUndefined();
     expect(await paths.repository.delete("00000001")).toBe(false);
+  });
+
+  it("rejects a durable claim when the atomic record no longer matches its listed snapshot", async () => {
+    const paths = await fixture();
+    await paths.repository.create(durableJob("00000001", paths.sessionFile));
+    const listed = await paths.repository.get("00000001");
+    if (listed === undefined) throw new Error("expected listed job");
+    await paths.repository.update("00000001", (current) => ({
+      ...current,
+      prompt: "replacement prompt",
+    }));
+
+    expect(await paths.repository.claimDue(1_000, "00000001", listed)).toBeUndefined();
+    expect(await paths.repository.get("00000001")).toMatchObject({
+      prompt: "replacement prompt",
+      runCount: 0,
+    });
   });
 
   it.each([

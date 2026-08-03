@@ -380,6 +380,33 @@ describe("persisted dispatch barrier and proof rules", () => {
     expect(await fixture.store.readBarrier()).toBeUndefined();
   });
 
+  it("clears an owned never-sent pending barrier but never a running barrier", async () => {
+    const fixture = await persistedFixture();
+    const leader = new OnDemandLeader({
+      store: fixture.store,
+      owner: ownerOne,
+      now: () => 1_000,
+    });
+    await leader.update({ dueWork: true, queuedWork: false, running: false, barrierActive: false });
+    const input = {
+      taskId: "1234abcd",
+      occurrenceToken: "a".repeat(16),
+      envelopedPrompt: prompt,
+      createdAt: 1_000,
+    };
+    await leader.createBarrierBeforeClaim(input, async () => ({ claimed: true }));
+    await leader.clearUndispatchedBarrier(input.occurrenceToken);
+    expect(await fixture.store.readBarrier()).toBeUndefined();
+
+    await leader.createBarrierBeforeClaim(input, async () => ({ claimed: true }));
+    await leader.markBarrierRunning(input.occurrenceToken, input.envelopedPrompt, 1_000);
+    await expect(leader.clearUndispatchedBarrier(input.occurrenceToken)).rejects.toBeInstanceOf(
+      BarrierProofError,
+    );
+    expect(await fixture.store.readBarrier()).toMatchObject({ state: "running" });
+    await leader.clearSettledBarrier(input.occurrenceToken, input.envelopedPrompt);
+  });
+
   it("requires the current lease and rejects a second active barrier", async () => {
     const fixture = await persistedFixture();
     const { lease } = await leaseAndBarrier(fixture.store);

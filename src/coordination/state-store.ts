@@ -71,6 +71,10 @@ export type BarrierClearProof =
   | {
       readonly kind: "claim-failed";
       readonly owner: ProcessIdentity;
+    }
+  | {
+      readonly kind: "dispatch-abandoned";
+      readonly owner: ProcessIdentity;
     };
 
 export type BarrierClassification = "pending" | "quarantined" | "running";
@@ -504,6 +508,7 @@ export class SessionStateStore {
         }
         return isDemonstrablyDead(this.#pidProbe, barrier.pid);
       case "claim-failed":
+      case "dispatch-abandoned":
         this.#assertLocalOwner(proof.owner);
         return barrier.state === "pending" && sameOwner(barrier, proof.owner);
     }

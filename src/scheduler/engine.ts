@@ -66,7 +66,7 @@ interface ActiveDispatch {
   barrier: DispatchBarrierV1;
   envelope: string | undefined;
   observedInput: string | undefined;
-  startedHere: boolean;
+  restored: boolean;
 }
 
 function compareJobs(left: RepositoryJob, right: RepositoryJob): number {
@@ -273,7 +273,7 @@ export class SchedulerEngine {
       if (
         barrier === undefined ||
         active === undefined ||
-        active.observedInput !== prompt ||
+        (active.observedInput !== prompt && !(active.restored && barrier.state === "pending")) ||
         !envelopeMatches(barrier, prompt)
       ) {
         return;
@@ -287,7 +287,7 @@ export class SchedulerEngine {
       this.#synchronizeBarrier(running);
       if (this.#active !== undefined) {
         this.#active.envelope = prompt;
-        this.#active.startedHere = true;
+        this.#active.restored = false;
       }
       this.#publishActive(running, 0);
       this.#schedule(generation, MAX_SCAN_DELAY_MS);
@@ -302,9 +302,7 @@ export class SchedulerEngine {
       const active = this.#active;
       if (barrier?.state !== "running" || active === undefined) return;
 
-      const envelope = active.startedHere
-        ? active.envelope
-        : matchingBranchEnvelope(barrier, branch);
+      const envelope = matchingBranchEnvelope(barrier, branch);
       if (envelope === undefined || !envelopeMatches(barrier, envelope)) return;
       const leading = await this.#leader.update(
         activity({ running: true, barrierActive: true }),
@@ -469,26 +467,34 @@ export class SchedulerEngine {
       },
       async () => {
         if (!this.#isCurrent(generation)) return undefined;
-        return candidate.repository.claimDue(claimTime, candidate.job.id);
+        return candidate.repository.claimDue(claimTime, candidate.job.id, candidate.job);
       },
     );
     if (prepared === undefined) return false;
 
+    const claimedEnvelope = envelopeFor(prepared.result.claimedJob, occurrenceToken);
+    if (claimedEnvelope !== envelope) {
+      throw new Error("atomically claimed job does not match its dispatch envelope snapshot");
+    }
     this.#active = {
       barrier: prepared.barrier,
-      envelope,
+      envelope: claimedEnvelope,
       observedInput: undefined,
-      startedHere: false,
+      restored: false,
     };
     if (!this.#isCurrent(generation)) return true;
     const leading = await this.#leader.update(
       activity({ queuedWork: queuedJobs > 1, barrierActive: true }),
       this.#now(),
     );
-    if (!leading || !this.#isCurrent(generation)) return true;
+    if (!this.#isCurrent(generation)) return true;
+    if (!leading) {
+      await this.#handleLeadershipLoss(prepared.barrier, queuedJobs, generation);
+      return true;
+    }
 
     try {
-      this.#dispatch.send(envelope);
+      this.#dispatch.send(claimedEnvelope);
     } catch (error) {
       this.#lastError = errorMessage(error);
     }
@@ -496,6 +502,53 @@ export class SchedulerEngine {
     const untilQuarantine = prepared.barrier.createdAt + BARRIER_QUARANTINE_MS - this.#now();
     this.#schedule(generation, Math.min(MAX_SCAN_DELAY_MS, Math.max(1, untilQuarantine)));
     return true;
+  }
+
+  async #handleLeadershipLoss(
+    barrier: DispatchBarrierV1,
+    queuedJobs: number,
+    generation: number,
+  ): Promise<void> {
+    let cleared = false;
+    try {
+      await this.#leader.clearUndispatchedBarrier(barrier.occurrenceToken);
+      cleared = true;
+    } catch (error) {
+      this.#lastError = errorMessage(error);
+      try {
+        const current = await this.#store.readBarrier();
+        cleared = current === undefined;
+        this.#synchronizeBarrier(current);
+      } catch (confirmationError) {
+        this.#lastError = `${this.#lastError}; cleanup confirmation failed: ${errorMessage(confirmationError)}`;
+      }
+    }
+    if (!this.#isCurrent(generation)) return;
+
+    if (cleared) {
+      this.#active = undefined;
+      const remaining = Math.max(0, queuedJobs - 1);
+      this.#publish({
+        state: remaining === 0 ? "idle" : "waiting",
+        started: true,
+        queuedJobs: remaining,
+        activeTaskId: null,
+        nextWakeAt: null,
+        unconfirmedDispatch: false,
+        lastError: this.#lastError ?? null,
+      });
+      this.#schedule(generation, MAX_SCAN_DELAY_MS);
+      return;
+    }
+
+    const current = this.#active?.barrier ?? barrier;
+    this.#publishActive(current, Math.max(0, queuedJobs - 1));
+    const untilQuarantine = current.createdAt + BARRIER_QUARANTINE_MS - this.#now();
+    const delay =
+      current.state === "pending"
+        ? Math.min(MAX_SCAN_DELAY_MS, Math.max(1, untilQuarantine))
+        : MAX_SCAN_DELAY_MS;
+    this.#schedule(generation, delay);
   }
 
   async #listJobs(): Promise<RepositoryJob[]> {
@@ -568,7 +621,7 @@ export class SchedulerEngine {
       barrier,
       envelope: undefined,
       observedInput: undefined,
-      startedHere: false,
+      restored: true,
     };
   }
 

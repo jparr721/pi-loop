@@ -353,6 +353,56 @@ describe("SchedulerEngine timing and dispatch", () => {
     expect(await run.durable.get("00000002")).toBeUndefined();
   });
 
+  it.each([
+    ["memory", "cancellation"],
+    ["memory", "replacement"],
+    ["durable", "cancellation"],
+    ["durable", "replacement"],
+  ] as const)(
+    "does not claim a %s job after an atomic %s race",
+    async (repositoryKind, mutationKind) => {
+      const run = await fixture({ now: 1_000, persisted: true });
+      const repository = repositoryKind === "memory" ? run.memory : run.durable;
+      const scheduled = cronJob("00000001", {
+        prompt: "listed prompt",
+        recurring: false,
+        nextScheduledAt: 1_000,
+        nextRunAt: 1_000,
+      });
+      if (repositoryKind === "memory") await repository.create(scheduled);
+      else await durableJob(run, scheduled);
+
+      const originalBarrier = run.store.createBarrier.bind(run.store);
+      vi.spyOn(run.store, "createBarrier").mockImplementation(async (...arguments_) => {
+        const barrier = await originalBarrier(...arguments_);
+        if (mutationKind === "cancellation") {
+          await repository.delete("00000001");
+        } else {
+          await repository.update("00000001", (current) => ({
+            ...current,
+            prompt: "replacement prompt",
+          }));
+        }
+        return barrier;
+      });
+
+      await run.engine.start();
+
+      expect(run.dispatch.sent).toEqual([]);
+      expect(await run.store.readBarrier()).toBeUndefined();
+      expect(run.clock.pendingTimers).toHaveLength(1);
+      if (mutationKind === "cancellation") {
+        expect(await repository.get("00000001")).toBeUndefined();
+      } else {
+        expect(await repository.get("00000001")).toMatchObject({
+          prompt: "replacement prompt",
+          runCount: 0,
+        });
+      }
+      await run.engine.stop();
+    },
+  );
+
   it("requires extension input and the exact before-start envelope, then clears only its settled run", async () => {
     const run = await fixture({ now: 1_000 });
     await run.memory.create(cronJob("00000001", { recurring: false, nextRunAt: 1_000 }));
@@ -370,6 +420,10 @@ describe("SchedulerEngine timing and dispatch", () => {
     await run.engine.onBeforeAgentStart(envelope);
     expect(await run.store.readBarrier()).toMatchObject({ state: "running" });
     await run.engine.onAgentSettled([{ role: "user", content: "another run" }]);
+    expect(await run.store.readBarrier()).toMatchObject({ state: "running" });
+    expect(run.dispatch.sent).toHaveLength(1);
+
+    await run.engine.onAgentSettled([{ role: "user", content: envelope }]);
     expect(await run.store.readBarrier()).toBeUndefined();
   });
 
@@ -409,7 +463,7 @@ describe("SchedulerEngine timing and dispatch", () => {
     await run.engine.onInput({ source: "extension", text: envelope });
     await run.engine.onBeforeAgentStart(envelope);
     expect(run.engine.status()).toMatchObject({ state: "running", unconfirmedDispatch: false });
-    await run.engine.onAgentSettled([]);
+    await run.engine.onAgentSettled([{ role: "user", content: envelope }]);
     expect(run.dispatch.sent).toHaveLength(2);
   });
 
@@ -458,7 +512,49 @@ describe("SchedulerEngine timing and dispatch", () => {
 
     expect(await run.memory.get("00000001")).toBeUndefined();
     expect(run.dispatch.sent).toEqual([]);
+    expect(await run.store.readBarrier()).toBeUndefined();
+    expect(run.engine.status()).toMatchObject({
+      state: "idle",
+      activeTaskId: null,
+      unconfirmedDispatch: false,
+    });
+    expect(run.clock.pendingTimers).toHaveLength(1);
+    await run.engine.stop();
+  });
+
+  it("monitors an owned never-sent barrier when leadership-loss cleanup cannot be confirmed", async () => {
+    const run = await fixture({ now: 1_000, persisted: true });
+    await run.memory.create(cronJob("00000001", { recurring: false, nextRunAt: 1_000 }));
+    const originalUpdate = run.leader.update.bind(run.leader);
+    let updates = 0;
+    vi.spyOn(run.leader, "update").mockImplementation(async (...arguments_) => {
+      updates += 1;
+      if (updates === 2) {
+        await run.leader.release();
+        return false;
+      }
+      return originalUpdate(...arguments_);
+    });
+    vi.spyOn(run.leader, "clearUndispatchedBarrier").mockRejectedValue(
+      new Error("barrier cleanup failed"),
+    );
+
+    await run.engine.start();
+
+    expect(run.dispatch.sent).toEqual([]);
     expect(await run.store.readBarrier()).toMatchObject({ taskId: "00000001", state: "pending" });
+    expect(run.engine.status()).toMatchObject({
+      state: "pending",
+      activeTaskId: "00000001",
+      unconfirmedDispatch: false,
+      lastError: "barrier cleanup failed",
+    });
+    expect(run.clock.pendingTimers).toHaveLength(1);
+
+    run.clock.advanceBy(5_000);
+    await run.engine.rescan();
+    expect(run.engine.status()).toMatchObject({ state: "paused", unconfirmedDispatch: true });
+    expect(run.dispatch.sent).toEqual([]);
     await run.engine.stop();
   });
 
@@ -595,11 +691,13 @@ describe("SchedulerEngine resume and expiry", () => {
     await reloaded.stop();
   });
 
-  it("does not apply wakeup fallback while its restored dispatch barrier is unresolved", async () => {
+  it("correlates input-before-reload with start-after-reload before applying wakeup fallback", async () => {
     const first = await fixture({ now: 1_000, persisted: true });
     await durableJob(first, wakeupJob("00000001", { nextScheduledAt: 1_000, nextRunAt: 1_000 }));
     await first.engine.start();
     expect(await first.durable.get("00000001")).toMatchObject({ state: "awaiting_decision" });
+    const envelope = first.dispatch.sent[0] as string;
+    await first.engine.onInput({ source: "extension", text: envelope });
     await first.engine.stop();
 
     const reloadedClock = first.clock;
@@ -625,10 +723,11 @@ describe("SchedulerEngine resume and expiry", () => {
     });
     expect(first.dispatch.sent).toHaveLength(1);
 
-    const envelope = first.dispatch.sent[0] as string;
-    await reloaded.onInput({ source: "extension", text: envelope });
+    await reloaded.onBeforeAgentStart(`${envelope}!`);
+    expect(await first.store.readBarrier()).toMatchObject({ state: "pending" });
     await reloaded.onBeforeAgentStart(envelope);
-    await reloaded.onAgentSettled([]);
+    expect(await first.store.readBarrier()).toMatchObject({ state: "running" });
+    await reloaded.onAgentSettled([{ role: "user", content: envelope }]);
     expect(await first.store.readBarrier()).toBeUndefined();
     expect(await first.durable.get("00000001")).toMatchObject({
       state: "scheduled",

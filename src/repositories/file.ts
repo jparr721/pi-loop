@@ -1,4 +1,5 @@
 import { constants } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import { join, resolve } from "node:path";
 import { parseTaskFile } from "../domain/schema.js";
 import type { DurableJobV1, SchedulerJob, TaskFileV1 } from "../domain/types.js";
@@ -252,12 +253,14 @@ export class FileTaskRepository implements TaskRepository {
     });
   }
 
-  claimDue(claimTime: number, id: string): Promise<ClaimResult> {
+  claimDue(claimTime: number, id: string, expectedJob: SchedulerJob): Promise<ClaimResult> {
+    const expectedSnapshot = structuredClone(expectedJob);
     return this.#mutate((document) => {
       const index = document.jobs.findIndex((job) => job.id === id && this.#belongsToSession(job));
       const found = index < 0 ? undefined : document.jobs[index];
       if (
         found === undefined ||
+        !isDeepStrictEqual(toView(found), expectedSnapshot) ||
         found.state !== "scheduled" ||
         (found.nextRunAt > claimTime &&
           !(found.kind === "cron" && found.recurring && found.expiresAt <= claimTime))

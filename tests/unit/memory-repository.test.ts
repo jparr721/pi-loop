@@ -87,7 +87,9 @@ describe("MemoryTaskRepository", () => {
     if (updated) updated.prompt = "mutated update result";
     expect((await store.get(input.id))?.prompt).toBe("updated");
 
-    const claimed = await store.claimDue(1_000, input.id);
+    const claimSnapshot = await store.get(input.id);
+    if (claimSnapshot === undefined) throw new Error("expected claim snapshot");
+    const claimed = await store.claimDue(1_000, input.id, claimSnapshot);
     if (claimed) {
       claimed.claimedJob.prompt = "mutated claimed job";
       if (claimed.persistedJob) claimed.persistedJob.prompt = "mutated persisted job";
@@ -170,8 +172,10 @@ describe("MemoryTaskRepository", () => {
     const store = repository(advance);
     await store.create(job("00000001"));
 
-    await expect(store.claimDue(999, "00000001")).resolves.toBeUndefined();
-    const result = await store.claimDue(1_234, "00000001");
+    const claimSnapshot = await store.get("00000001");
+    if (claimSnapshot === undefined) throw new Error("expected claim snapshot");
+    await expect(store.claimDue(999, "00000001", claimSnapshot)).resolves.toBeUndefined();
+    const result = await store.claimDue(1_234, "00000001", claimSnapshot);
     expect(result?.claimedJob).toMatchObject({ runCount: 1, lastRunAt: 1_234 });
     expect(await store.get("00000001")).toMatchObject({
       runCount: 1,
@@ -181,14 +185,34 @@ describe("MemoryTaskRepository", () => {
     expect(advance).toHaveBeenCalledTimes(1);
 
     await store.create(job("00000002", { state: "paused_error", lastError: "bad schedule" }));
-    await expect(store.claimDue(2_000, "00000002")).resolves.toBeUndefined();
+    const pausedSnapshot = await store.get("00000002");
+    if (pausedSnapshot === undefined) throw new Error("expected paused snapshot");
+    await expect(store.claimDue(2_000, "00000002", pausedSnapshot)).resolves.toBeUndefined();
+  });
+
+  it("rejects a claim when the atomic record no longer matches its listed snapshot", async () => {
+    const advance = vi.fn(removeAfterClaim);
+    const store = repository(advance);
+    await store.create(job("00000001", { prompt: "listed prompt" }));
+    const listed = await store.get("00000001");
+    if (listed === undefined) throw new Error("expected listed job");
+    await store.update("00000001", (current) => ({ ...current, prompt: "replacement prompt" }));
+
+    await expect(store.claimDue(1_000, "00000001", listed)).resolves.toBeUndefined();
+    expect(advance).not.toHaveBeenCalled();
+    expect(await store.get("00000001")).toMatchObject({
+      prompt: "replacement prompt",
+      runCount: 0,
+    });
   });
 
   it("removes one-shots in the claim transaction", async () => {
     const store = repository();
     await store.create(job("00000001", { recurring: false }));
 
-    const claimed = await store.claimDue(1_000, "00000001");
+    const claimSnapshot = await store.get("00000001");
+    if (claimSnapshot === undefined) throw new Error("expected claim snapshot");
+    const claimed = await store.claimDue(1_000, "00000001", claimSnapshot);
     expect(claimed?.claimedJob.id).toBe("00000001");
     expect(await store.get("00000001")).toBeUndefined();
   });
@@ -209,7 +233,9 @@ describe("MemoryTaskRepository", () => {
     });
     await store.create(job("00000001"));
 
-    await store.claimDue(9_999, "00000001");
+    const claimSnapshot = await store.get("00000001");
+    if (claimSnapshot === undefined) throw new Error("expected claim snapshot");
+    await store.claimDue(9_999, "00000001", claimSnapshot);
     expect(observedClaimTimes).toEqual([9_999]);
     expect((await store.get("00000001"))?.nextRunAt).toBe(10_000);
   });

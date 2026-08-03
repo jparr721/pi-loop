@@ -143,6 +143,13 @@ export class OnDemandLeader {
     });
   }
 
+  async clearUndispatchedBarrier(occurrenceToken: string): Promise<void> {
+    await this.#store.clearBarrier(occurrenceToken, {
+      kind: "dispatch-abandoned",
+      owner: this.#owner,
+    });
+  }
+
   async release(): Promise<void> {
     const token = this.#lease?.token;
     if (token !== undefined) await this.#store.releaseLease(token);
