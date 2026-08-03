@@ -20,6 +20,8 @@ const ENVELOPE = /^\[pi-loop task ([0-9a-f]{8}) occurrence ([0-9a-f]{16})\]\n/;
 const OCCURRENCE_TOKEN = /^[0-9a-f]{16}$/;
 
 export interface DispatchPort {
+  /** Resolve dispatch-only prompt content without mutating the stored job. */
+  prepare?(job: SchedulerJob): Promise<SchedulerJob>;
   send(envelopedPrompt: string): void;
 }
 
@@ -457,7 +459,18 @@ export class SchedulerEngine {
     if (!OCCURRENCE_TOKEN.test(occurrenceToken)) {
       throw new Error("occurrence token generator must return 16 lowercase hex characters");
     }
-    const envelope = envelopeFor(candidate.job, occurrenceToken);
+    const dispatchJob =
+      this.#dispatch.prepare === undefined
+        ? candidate.job
+        : await this.#dispatch.prepare(structuredClone(candidate.job));
+    if (
+      dispatchJob.id !== candidate.job.id ||
+      dispatchJob.promptMode !== candidate.job.promptMode ||
+      dispatchJob.kind !== candidate.job.kind
+    ) {
+      throw new Error("dispatch preparation may only resolve prompt content");
+    }
+    const envelope = envelopeFor(dispatchJob, occurrenceToken);
     const prepared = await this.#leader.createBarrierBeforeClaim(
       {
         taskId: candidate.job.id,
@@ -472,7 +485,10 @@ export class SchedulerEngine {
     );
     if (prepared === undefined) return false;
 
-    const claimedEnvelope = envelopeFor(prepared.result.claimedJob, occurrenceToken);
+    const claimedEnvelope = envelopeFor(
+      { ...prepared.result.claimedJob, prompt: dispatchJob.prompt },
+      occurrenceToken,
+    );
     if (claimedEnvelope !== envelope) {
       throw new Error("atomically claimed job does not match its dispatch envelope snapshot");
     }
