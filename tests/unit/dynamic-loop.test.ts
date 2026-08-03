@@ -10,10 +10,12 @@ import {
   type ActiveScheduledRun,
   scheduleWakeup,
 } from "../../src/loop/controller.js";
+import { FileTaskRepository } from "../../src/repositories/file.js";
 import { MemoryTaskRepository } from "../../src/repositories/memory.js";
 import { advanceJob, resumeJob } from "../../src/scheduler/advance.js";
 import { SchedulerEngine } from "../../src/scheduler/engine.js";
 import { FakeClock, FakeDispatch } from "../helpers/fakes.js";
+import { readTaskFile } from "../helpers/fs.js";
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -153,6 +155,51 @@ describe("ScheduleWakeup controller", () => {
       state: "scheduled",
       nextRunAt: 62_000,
     });
+  });
+
+  it("shares first-decision authority across equivalent durable active-run contexts", async () => {
+    const root = await realpath(tmpdir());
+    const projectDir = await mkdtemp(join(root, "pi-loop-controller-"));
+    cleanups.push(() => rm(projectDir, { recursive: true, force: true }));
+    const sessionFile = join(projectDir, "session.jsonl");
+    const repository = new FileTaskRepository({
+      projectDir,
+      sessionId: "session-1",
+      sessionFile,
+      advance: advanceJob,
+      now: () => 2_000,
+      sleep: async () => undefined,
+      processStartedAt: 0,
+    });
+    await repository.create(wakeupJob({ durable: true, sessionFile }));
+    const firstRescan = vi.fn(async () => undefined);
+    const repeatedRescan = vi.fn(async () => undefined);
+    const firstContext: ActiveScheduledRun = {
+      jobId: "00000001",
+      iterationStartedAt: 1_000,
+      repository,
+      now: () => 2_000,
+      rescan: firstRescan,
+    };
+    const equivalentContext: ActiveScheduledRun = {
+      jobId: "00000001",
+      iterationStartedAt: 1_000,
+      repository,
+      now: () => 9_000,
+      rescan: repeatedRescan,
+    };
+    const primary = join(projectDir, ".pi", "scheduled_tasks.json");
+
+    const first = await scheduleWakeup({ delaySeconds: 60 }, firstContext);
+    expect((await readTaskFile(primary)).revision).toBe(2);
+    const update = vi.spyOn(repository, "update");
+    const repeated = await scheduleWakeup({ stop: true }, equivalentContext);
+
+    expect(repeated).toEqual({ ...first, alreadyRecorded: true });
+    expect(update).not.toHaveBeenCalled();
+    expect((await readTaskFile(primary)).revision).toBe(2);
+    expect(firstRescan).toHaveBeenCalledOnce();
+    expect(repeatedRescan).not.toHaveBeenCalled();
   });
 
   it("switches a prompt replacement to inline and enforces its byte cap", async () => {

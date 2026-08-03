@@ -47,7 +47,21 @@ type RecordedWakeupResult =
       readonly jobId: string;
     };
 
-const decisions = new WeakMap<ActiveScheduledRun, Promise<RecordedWakeupResult>>();
+const decisions = new WeakMap<TaskRepository, Map<string, Promise<RecordedWakeupResult>>>();
+
+function decisionIdentity(activeRun: ActiveScheduledRun): string {
+  return `${activeRun.jobId}:${activeRun.iterationStartedAt}`;
+}
+
+function repositoryDecisions(
+  repository: TaskRepository,
+): Map<string, Promise<RecordedWakeupResult>> {
+  const existing = decisions.get(repository);
+  if (existing !== undefined) return existing;
+  const created = new Map<string, Promise<RecordedWakeupResult>>();
+  decisions.set(repository, created);
+  return created;
+}
 
 function utf8Bytes(value: string): number {
   return Buffer.byteLength(value, "utf8");
@@ -179,17 +193,25 @@ export async function scheduleWakeup(
   activeRun: ActiveScheduledRun,
 ): Promise<WakeupResult> {
   validateInput(input);
-  const recorded = decisions.get(activeRun);
+  const repositoryRegistry = repositoryDecisions(activeRun.repository);
+  const identity = decisionIdentity(activeRun);
+  const recorded = repositoryRegistry.get(identity);
   if (recorded !== undefined) {
     return { ...(await recorded), alreadyRecorded: true } as WakeupResult;
   }
 
   const decision = recordDecision(input, activeRun);
-  decisions.set(activeRun, decision);
+  repositoryRegistry.set(identity, decision);
   try {
-    return { ...(await decision), alreadyRecorded: false } as WakeupResult;
+    const result = await decision;
+    const jobPrefix = `${activeRun.jobId}:`;
+    for (const key of repositoryRegistry.keys()) {
+      if (key !== identity && key.startsWith(jobPrefix)) repositoryRegistry.delete(key);
+    }
+    return { ...result, alreadyRecorded: false } as WakeupResult;
   } catch (error) {
-    if (decisions.get(activeRun) === decision) decisions.delete(activeRun);
+    if (repositoryRegistry.get(identity) === decision) repositoryRegistry.delete(identity);
+    if (repositoryRegistry.size === 0) decisions.delete(activeRun.repository);
     throw error;
   }
 }

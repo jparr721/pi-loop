@@ -1,4 +1,4 @@
-import { mkdir, symlink, writeFile } from "node:fs/promises";
+import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
@@ -76,6 +76,39 @@ describe("maintenance prompt resolution", () => {
       await expect(
         resolveMaintenancePrompt({ projectDir, projectTrusted: true, agentDir }),
       ).rejects.toThrow("regular file");
+    } finally {
+      await other.cleanup();
+    }
+  });
+
+  it("rejects malformed UTF-8, including malformed content at the byte boundary", async () => {
+    const path = join(context.projectDir, ".pi", "loop.md");
+    await writeFile(path, Buffer.from([0xff]));
+    await expect(resolveMaintenancePrompt(context)).rejects.toThrow("valid UTF-8");
+
+    await writeFile(path, Buffer.concat([Buffer.alloc(24_999, 0x61), Buffer.from([0xff])]));
+    await expect(resolveMaintenancePrompt(context)).rejects.toThrow("valid UTF-8");
+  });
+
+  it("rejects symlinked trusted-root descendants and global roots", async () => {
+    const outsidePi = join(context.projectDir, "outside-pi");
+    await mkdir(outsidePi);
+    await writeFile(join(outsidePi, "loop.md"), "outside project instructions");
+    await rm(join(context.projectDir, ".pi"), { recursive: true });
+    await symlink(outsidePi, join(context.projectDir, ".pi"), "dir");
+    await expect(resolveMaintenancePrompt(context)).rejects.toThrow("symbolic link");
+
+    const other = await temporaryProject();
+    try {
+      const projectDir = join(other.path, "project");
+      const agentDir = join(other.path, "agent");
+      const outsideAgent = join(other.path, "outside-agent");
+      await Promise.all([mkdir(projectDir), mkdir(outsideAgent)]);
+      await writeFile(join(outsideAgent, "loop.md"), "outside global instructions");
+      await symlink(outsideAgent, agentDir, "dir");
+      await expect(
+        resolveMaintenancePrompt({ projectDir, projectTrusted: false, agentDir }),
+      ).rejects.toThrow("symbolic link");
     } finally {
       await other.cleanup();
     }
