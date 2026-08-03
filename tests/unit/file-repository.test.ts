@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { lstat, mkdir, readFile, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, readdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -99,6 +99,128 @@ describe("FileTaskRepository durable transactions", () => {
       expect((await lstat(paths.primary)).mode & 0o777).toBe(0o600);
       expect((await lstat(paths.backup)).mode & 0o777).toBe(0o600);
     }
+  });
+
+  it("locks and rechecks an observed-absent primary before returning a read", async () => {
+    const paths = await fixture();
+    await mkdir(paths.piDir, { mode: 0o700 });
+    const { durable: _durable, ...stored } = durableJob("00000001", paths.sessionFile);
+    let primaryStats = 0;
+    let lockMkdir = 0;
+    const fileSystem: FileSystem = {
+      ...nodeFileSystem,
+      async lstat(path) {
+        if (path === paths.primary) {
+          primaryStats += 1;
+          if (primaryStats === 2) {
+            await writeJson(paths.primary, { version: 1, revision: 1, jobs: [stored] });
+            throw Object.assign(new Error("observed absent"), { code: "ENOENT" });
+          }
+        }
+        return nodeFileSystem.lstat(path);
+      },
+      async mkdir(path, options) {
+        if (path === paths.lock) lockMkdir += 1;
+        await nodeFileSystem.mkdir(path, options);
+      },
+    };
+    const repository = new FileTaskRepository({
+      projectDir: paths.path,
+      sessionId: paths.sessionId,
+      sessionFile: paths.sessionFile,
+      advance: removeAfterClaim,
+      fileSystem,
+    });
+
+    expect((await repository.list()).map(({ id }) => id)).toEqual(["00000001"]);
+    expect(lockMkdir).toBeGreaterThan(0);
+  });
+
+  it("fsyncs a newly created .pi parent before the first lock and .pi after first rename", async () => {
+    const paths = await fixture();
+    const events: string[] = [];
+    const fileSystem: FileSystem = {
+      ...nodeFileSystem,
+      async mkdir(path, options) {
+        events.push(`mkdir:${path}`);
+        await nodeFileSystem.mkdir(path, options);
+      },
+      async open(path, flags, mode) {
+        const handle = await nodeFileSystem.open(path, flags, mode);
+        return {
+          ...handle,
+          async sync() {
+            if (path === paths.path || path === paths.piDir) events.push(`sync-dir:${path}`);
+            await handle.sync();
+          },
+        };
+      },
+      async rename(from, to) {
+        events.push(`rename:${from}->${to}`);
+        await nodeFileSystem.rename(from, to);
+      },
+    };
+    const repository = new FileTaskRepository({
+      projectDir: paths.path,
+      sessionId: paths.sessionId,
+      sessionFile: paths.sessionFile,
+      advance: removeAfterClaim,
+      fileSystem,
+    });
+
+    await repository.create(durableJob("00000001", paths.sessionFile));
+    const piMkdir = events.indexOf(`mkdir:${paths.piDir}`);
+    const projectSync = events.indexOf(`sync-dir:${paths.path}`);
+    const lockMkdir = events.indexOf(`mkdir:${paths.lock}`);
+    const primaryRename = events.findIndex(
+      (event) => event.startsWith("rename:") && event.endsWith(`->${paths.primary}`),
+    );
+    const piSync = events.indexOf(`sync-dir:${paths.piDir}`);
+    expect(piMkdir).toBeGreaterThanOrEqual(0);
+    expect(projectSync).toBeGreaterThan(piMkdir);
+    expect(lockMkdir).toBeGreaterThan(projectSync);
+    expect(piSync).toBeGreaterThan(primaryRename);
+  });
+
+  it("bounds task-file reads to the 2 MiB cap plus one byte across file growth", async () => {
+    const paths = await fixture();
+    await paths.repository.create(durableJob("00000001", paths.sessionFile));
+    let grew = false;
+    let readFileCalls = 0;
+    let largestRead = 0;
+    const fileSystem: FileSystem = {
+      ...nodeFileSystem,
+      async open(path, flags, mode) {
+        const handle = await nodeFileSystem.open(path, flags, mode);
+        if (path !== paths.primary) return handle;
+        return {
+          ...handle,
+          async readFile() {
+            readFileCalls += 1;
+            throw new Error("unbounded readFile used");
+          },
+          async read(buffer, offset, length, position) {
+            largestRead = Math.max(largestRead, length);
+            if (!grew) {
+              grew = true;
+              await writeFile(paths.primary, Buffer.alloc(TASK_FILE_MAX_BYTES + 2, "x"));
+            }
+            return handle.read(buffer, offset, length, position);
+          },
+        };
+      },
+    };
+    const repository = new FileTaskRepository({
+      projectDir: paths.path,
+      sessionId: paths.sessionId,
+      sessionFile: paths.sessionFile,
+      advance: removeAfterClaim,
+      fileSystem,
+    });
+
+    await expect(repository.list()).rejects.toThrow("file exceeds 2 MiB");
+    expect(readFileCalls).toBe(0);
+    expect(largestRead).toBeLessThanOrEqual(TASK_FILE_MAX_BYTES + 1);
   });
 
   it("flushes each temp before its rename and fences every rename", async () => {
@@ -581,6 +703,140 @@ describe("acquireDirectoryLock", () => {
     await handle.release();
   });
 
+  it("does not let a delayed stale-owner claimant poison the replacement owner", async () => {
+    const paths = await fixture();
+    await mkdir(paths.piDir, { mode: 0o700 });
+    await writeLock(paths.lock, owner({ acquiredAt: 1 }));
+    let now = 31_001;
+    let signalProbe: (() => void) | undefined;
+    let resumeProbe: (() => void) | undefined;
+    const probeStarted = new Promise<void>((resolve) => {
+      signalProbe = resolve;
+    });
+    const probeGate = new Promise<void>((resolve) => {
+      resumeProbe = resolve;
+    });
+    const delayed = acquireDirectoryLock({
+      lockPath: paths.lock,
+      now: () => now,
+      sleep: async (milliseconds) => {
+        now += milliseconds;
+      },
+      timeoutMs: 100,
+      retryMs: 1,
+      pid: 700,
+      processStartedAt: 20,
+      randomToken: () => "7".repeat(32),
+      pidProbe: async () => {
+        signalProbe?.();
+        await probeGate;
+        throw esrch();
+      },
+    });
+    await probeStarted;
+
+    const replacement = await acquireDirectoryLock({
+      lockPath: paths.lock,
+      now: () => 31_001,
+      pid: 800,
+      processStartedAt: 30,
+      randomToken: () => "8".repeat(32),
+      pidProbe: () => {
+        throw esrch();
+      },
+    });
+    resumeProbe?.();
+    await expect(delayed).rejects.toBeInstanceOf(LockTimeoutError);
+    expect(await readdir(paths.lock)).toEqual(["owner.json"]);
+    await replacement.assertOwner();
+    await replacement.release();
+  });
+
+  it("cleans a recovery claim after a post-claim failure so recovery can retry", async () => {
+    const paths = await fixture();
+    await mkdir(paths.piDir, { mode: 0o700 });
+    await writeLock(paths.lock, owner({ acquiredAt: 1 }));
+    let failRename = true;
+    const fileSystem: FileSystem = {
+      ...nodeFileSystem,
+      async rename(from, to) {
+        if (failRename && from === paths.lock && to.includes(".stale-")) {
+          failRename = false;
+          throw Object.assign(new Error("injected post-claim failure"), { code: "EIO" });
+        }
+        await nodeFileSystem.rename(from, to);
+      },
+    };
+    const options = {
+      lockPath: paths.lock,
+      fileSystem,
+      now: () => 31_001,
+      pid: 700,
+      processStartedAt: 20,
+      randomToken: () => "7".repeat(32),
+      pidProbe: () => {
+        throw esrch();
+      },
+    };
+
+    await expect(acquireDirectoryLock(options)).rejects.toMatchObject({ code: "EIO" });
+    expect((await readdir(paths.lock)).sort()).toEqual(["owner.json"]);
+    const recovered = await acquireDirectoryLock(options);
+    await recovered.assertOwner();
+    await recovered.release();
+  });
+
+  it("ignores an unpublished recovery staging directory left by a crash", async () => {
+    const paths = await fixture();
+    await mkdir(paths.piDir, { mode: 0o700 });
+    const staleOwner = owner({ acquiredAt: 1 });
+    await writeLock(paths.lock, staleOwner);
+    await mkdir(join(paths.lock, `.recovery-stage-${staleOwner.token}-${"c".repeat(32)}`), {
+      mode: 0o700,
+    });
+
+    const recovered = await acquireDirectoryLock({
+      lockPath: paths.lock,
+      now: () => 31_001,
+      pid: 700,
+      processStartedAt: 20,
+      randomToken: () => "7".repeat(32),
+      pidProbe: () => {
+        throw esrch();
+      },
+    });
+    await recovered.assertOwner();
+    await recovered.release();
+  });
+
+  it("reclaims an abandoned dead recovery claim without an age-only clear", async () => {
+    const paths = await fixture();
+    await mkdir(paths.piDir, { mode: 0o700 });
+    const staleOwner = owner({ acquiredAt: 1 });
+    await writeLock(paths.lock, staleOwner);
+    const claimPath = join(paths.lock, `.recovery-${staleOwner.token}`);
+    await mkdir(claimPath, { mode: 0o700 });
+    await writeJson(
+      join(claimPath, "owner.json"),
+      owner({ token: "c".repeat(32), pid: 888_888, acquiredAt: 1 }),
+    );
+    const pidProbe = vi.fn(() => {
+      throw esrch();
+    });
+
+    const recovered = await acquireDirectoryLock({
+      lockPath: paths.lock,
+      now: () => 61_001,
+      pid: 700,
+      processStartedAt: 20,
+      randomToken: () => "7".repeat(32),
+      pidProbe,
+    });
+    expect(pidProbe).toHaveBeenCalledWith(999_999);
+    expect(pidProbe).toHaveBeenCalledWith(888_888);
+    await recovered.release();
+  });
+
   it("serializes concurrent stale recovery claimants without stealing the replacement lock", async () => {
     const paths = await fixture();
     await mkdir(paths.piDir, { mode: 0o700 });
@@ -608,6 +864,53 @@ describe("acquireDirectoryLock", () => {
     const loser = await (winner.name === "first" ? secondPromise : firstPromise);
     await loser.handle.assertOwner();
     await loser.handle.release();
+  });
+
+  it("bounds owner reads to the 4 KiB cap plus one byte across file growth", async () => {
+    const paths = await fixture();
+    await mkdir(paths.piDir, { mode: 0o700 });
+    await writeLock(paths.lock, owner());
+    const ownerPath = join(paths.lock, "owner.json");
+    let grew = false;
+    let readFileCalls = 0;
+    let largestRead = 0;
+    const fileSystem: FileSystem = {
+      ...nodeFileSystem,
+      async open(path, flags, mode) {
+        const handle = await nodeFileSystem.open(path, flags, mode);
+        if (path !== ownerPath) return handle;
+        return {
+          ...handle,
+          async readFile() {
+            readFileCalls += 1;
+            throw new Error("unbounded owner readFile used");
+          },
+          async read(buffer, offset, length, position) {
+            largestRead = Math.max(largestRead, length);
+            if (!grew) {
+              grew = true;
+              await writeFile(ownerPath, Buffer.alloc(4_098, "x"));
+            }
+            return handle.read(buffer, offset, length, position);
+          },
+        };
+      },
+    };
+    let now = 31_000;
+
+    await expect(
+      acquireDirectoryLock({
+        lockPath: paths.lock,
+        fileSystem,
+        now: () => now,
+        sleep: async (milliseconds) => {
+          now += milliseconds;
+        },
+        timeoutMs: 100,
+      }),
+    ).rejects.toBeInstanceOf(LockTimeoutError);
+    expect(readFileCalls).toBe(0);
+    expect(largestRead).toBeLessThanOrEqual(4_097);
   });
 
   it("does not recover a dead PID before the lock is 30 seconds old", async () => {

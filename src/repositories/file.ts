@@ -17,6 +17,7 @@ import {
   type FileSystem,
   type OpenFile,
   FileSafetyError,
+  readFileBounded,
   type LockOptions,
   nodeFileSystem,
 } from "./file-lock.js";
@@ -420,14 +421,29 @@ export class FileTaskRepository implements TaskRepository {
 
   async #readCurrent(underLock: boolean): Promise<ReadFile> {
     const piExists = await this.#prepareStorage(underLock);
-    if (!piExists) return { document: emptyDocument(), bytes: Buffer.alloc(0) };
+    if (!piExists) {
+      return underLock
+        ? { document: emptyDocument(), bytes: Buffer.alloc(0) }
+        : this.#readAfterObservedAbsence();
+    }
     await this.#assertProtectedPaths();
     const primary = await this.#readDocument(this.#primaryPath, false);
     if (primary !== undefined) return primary;
+    if (!underLock) return this.#readAfterObservedAbsence();
     if ((await this.#pathStat(this.#backupPath)) !== undefined) {
       throw new FileCorruptionError(this.#primaryPath, "primary is absent while a backup exists");
     }
     return { document: emptyDocument(), bytes: Buffer.alloc(0) };
+  }
+
+  async #readAfterObservedAbsence(): Promise<ReadFile> {
+    await this.#prepareStorage(true);
+    const lock = await this.#acquireLock();
+    try {
+      return await this.#readCurrent(true);
+    } finally {
+      await lock.release();
+    }
   }
 
   async #readDocument(path: string, required: boolean): Promise<ReadFile | undefined> {
@@ -449,7 +465,7 @@ export class FileTaskRepository implements TaskRepository {
       if (openedStat.size > TASK_FILE_MAX_BYTES) {
         throw new FileCorruptionError(path, "file exceeds 2 MiB");
       }
-      const bytes = await handle.readFile();
+      const bytes = await readFileBounded(handle, TASK_FILE_MAX_BYTES);
       if (bytes.byteLength > TASK_FILE_MAX_BYTES) {
         throw new FileCorruptionError(path, "file exceeds 2 MiB");
       }
@@ -466,6 +482,7 @@ export class FileTaskRepository implements TaskRepository {
         throw new FileCorruptionError(path, "invalid task-file schema", { cause: error });
       }
     } catch (error) {
+      if (!required && errorCode(error) === "ENOENT") return undefined;
       if (["ELOOP", "EISDIR", "ENOTDIR"].includes(errorCode(error) ?? "")) {
         throw new FileSafetyError(path, "symbolic links and non-regular files are not allowed");
       }
@@ -500,9 +517,11 @@ export class FileTaskRepository implements TaskRepository {
     }
 
     let piStat = await this.#pathStat(this.#piDir);
+    let createdPiDirectory = false;
     if (piStat === undefined && create) {
       try {
         await this.#fileSystem.mkdir(this.#piDir, { mode: 0o700 });
+        createdPiDirectory = true;
       } catch (error) {
         if (errorCode(error) !== "EEXIST") throw error;
       }
@@ -514,6 +533,7 @@ export class FileTaskRepository implements TaskRepository {
     }
     if (!piStat.isDirectory()) throw new FileSafetyError(this.#piDir, "expected a directory");
     if (create) await setPrivateDirectoryMode(this.#fileSystem, this.#piDir);
+    if (createdPiDirectory) await this.#flushDirectoryBestEffort(this.#projectDir);
     return true;
   }
 
@@ -669,10 +689,10 @@ export class FileTaskRepository implements TaskRepository {
     }
   }
 
-  async #flushDirectoryBestEffort(): Promise<void> {
+  async #flushDirectoryBestEffort(path: string = this.#piDir): Promise<void> {
     let handle: OpenFile | undefined;
     try {
-      handle = await this.#fileSystem.open(this.#piDir, constants.O_RDONLY | NO_FOLLOW);
+      handle = await this.#fileSystem.open(path, constants.O_RDONLY | NO_FOLLOW);
       await handle.sync();
     } catch {
       // Some supported filesystems cannot fsync directory handles.

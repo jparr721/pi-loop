@@ -7,7 +7,7 @@ export const LOCK_TIMEOUT_MS = 5_000;
 export const LOCK_STALE_MS = 30_000;
 const DEFAULT_RETRY_MS = 25;
 const OWNER_FILE = "owner.json";
-const RECOVERY_FILE = ".recovery";
+const RECOVERY_PREFIX = ".recovery-";
 const NO_FOLLOW = constants.O_NOFOLLOW ?? 0;
 const PROCESS_STARTED_AT = Math.max(0, Math.trunc(Date.now() - process.uptime() * 1_000));
 
@@ -37,6 +37,21 @@ export interface OpenFile {
   ): Promise<{ bytesWritten: number }>;
   sync(): Promise<void>;
   close(): Promise<void>;
+}
+
+export async function readFileBounded(handle: OpenFile, maxBytes: number): Promise<Buffer> {
+  const limit = maxBytes + 1;
+  const buffer = Buffer.allocUnsafe(limit);
+  let position = 0;
+  while (position < limit) {
+    const { bytesRead } = await handle.read(buffer, position, limit - position, position);
+    if (!Number.isSafeInteger(bytesRead) || bytesRead < 0 || bytesRead > limit - position) {
+      throw new FileSafetyError("file handle", "read returned an invalid byte count");
+    }
+    if (bytesRead === 0) break;
+    position += bytesRead;
+  }
+  return buffer.subarray(0, position);
 }
 
 export interface FileSystem {
@@ -249,7 +264,7 @@ async function readOwner(fileSystem: FileSystem, lockPath: string): Promise<Lock
     handle = await fileSystem.open(ownerPath, constants.O_RDONLY | NO_FOLLOW);
     const openedStat = await handle.stat();
     if (!openedStat.isFile() || openedStat.size > LOCK_OWNER_MAX_BYTES) return undefined;
-    const bytes = await handle.readFile();
+    const bytes = await readFileBounded(handle, LOCK_OWNER_MAX_BYTES);
     if (bytes.byteLength > LOCK_OWNER_MAX_BYTES) return undefined;
     return parseOwner(JSON.parse(bytes.toString("utf8")));
   } catch {
@@ -308,33 +323,146 @@ async function isDemonstrablyAbsent(probe: PidProbe, pid: number): Promise<boole
   }
 }
 
-async function claimStaleRecovery(
-  fileSystem: FileSystem,
-  lockPath: string,
-  token: string,
+interface RecoveryClaim {
+  path: string;
+  token: string;
+}
+
+type RecoveryOptions = Required<
+  Pick<
+    LockOptions,
+    | "lockPath"
+    | "now"
+    | "pidProbe"
+    | "fileSystem"
+    | "staleMs"
+    | "pid"
+    | "processStartedAt"
+    | "randomToken"
+  >
+>;
+
+async function retireAbandonedRecoveryClaim(
+  options: RecoveryOptions,
+  claimPath: string,
 ): Promise<boolean> {
-  const recoveryPath = `${lockPath}/${RECOVERY_FILE}`;
-  let handle: OpenFile | undefined;
+  const claim = await readOwner(options.fileSystem, claimPath);
+  if (claim === undefined) return false;
+  const observedAt = options.now();
+  if (!isSafeIntegerAtLeast(observedAt, 0)) {
+    throw new FileSafetyError(options.lockPath, "clock returned an invalid timestamp");
+  }
+  if (observedAt - claim.acquiredAt < options.staleMs) return false;
+  if (!(await isDemonstrablyAbsent(options.pidProbe, claim.pid))) return false;
+
+  const retiredPath = `${options.lockPath}/${RECOVERY_PREFIX}retired-${claim.token}`;
+  const retiredStat = await pathStat(options.fileSystem, retiredPath);
+  if (retiredStat?.isSymbolicLink()) {
+    throw new FileSafetyError(retiredPath, "symbolic links are not allowed");
+  }
+  if (retiredStat !== undefined) return false;
+  const confirmed = await readOwner(options.fileSystem, claimPath);
+  if (confirmed?.token !== claim.token) return false;
   try {
-    handle = await fileSystem.open(
-      recoveryPath,
-      constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | NO_FOLLOW,
-      0o600,
-    );
-    await handle.writeFile(`${token}\n`);
-    await handle.sync();
+    // The immediately preceding claim-owner re-read fences this retirement.
+    await options.fileSystem.rename(claimPath, retiredPath);
     return true;
   } catch (error) {
-    if (["EEXIST", "ELOOP", "ENOENT"].includes(errorCode(error) ?? "")) return false;
+    if (["ENOENT", "EEXIST", "ENOTEMPTY", "EISDIR"].includes(errorCode(error) ?? "")) {
+      return false;
+    }
     throw error;
-  } finally {
-    await handle?.close().catch(() => undefined);
   }
 }
 
-async function tryRecoverStaleLock(
-  options: Required<Pick<LockOptions, "lockPath" | "now" | "pidProbe" | "fileSystem" | "staleMs">>,
-): Promise<boolean> {
+async function acquireRecoveryClaim(
+  options: RecoveryOptions,
+  observedOwner: LockOwner,
+): Promise<RecoveryClaim | undefined> {
+  const claimPath = `${options.lockPath}/${RECOVERY_PREFIX}${observedOwner.token}`;
+  for (;;) {
+    const current = await readOwner(options.fileSystem, options.lockPath);
+    if (current?.token !== observedOwner.token) return undefined;
+
+    const token = options.randomToken(16);
+    if (!/^[0-9a-f]{32}$/.test(token)) {
+      throw new FileSafetyError(claimPath, "random token must be 32 lowercase hex characters");
+    }
+    const stagingPath = `${options.lockPath}/${RECOVERY_PREFIX}stage-${observedOwner.token}-${token}`;
+    let staged = false;
+    try {
+      await options.fileSystem.mkdir(stagingPath, { mode: 0o700 });
+      staged = true;
+      await setPrivateDirectoryMode(options.fileSystem, stagingPath);
+      const acquiredAt = options.now();
+      if (!isSafeIntegerAtLeast(acquiredAt, 0)) {
+        throw new FileSafetyError(stagingPath, "clock returned an invalid timestamp");
+      }
+      await writeOwner(options.fileSystem, stagingPath, {
+        version: 1,
+        token,
+        pid: options.pid,
+        processStartedAt: options.processStartedAt,
+        acquiredAt,
+      });
+
+      const confirmedOwner = await readOwner(options.fileSystem, options.lockPath);
+      if (confirmedOwner?.token !== observedOwner.token) return undefined;
+      const existingClaim = await pathStat(options.fileSystem, claimPath);
+      if (existingClaim?.isSymbolicLink()) {
+        throw new FileSafetyError(claimPath, "symbolic links are not allowed");
+      }
+      if (existingClaim !== undefined) {
+        if (!(await retireAbandonedRecoveryClaim(options, claimPath))) return undefined;
+        continue;
+      }
+      const confirmedClaim = await readOwner(options.fileSystem, stagingPath);
+      if (confirmedClaim?.token !== token) return undefined;
+      try {
+        // The immediately preceding staged-claim owner re-read fences publication.
+        await options.fileSystem.rename(stagingPath, claimPath);
+        staged = false;
+        return { path: claimPath, token };
+      } catch (error) {
+        if (["EEXIST", "ENOTEMPTY", "EISDIR"].includes(errorCode(error) ?? "")) {
+          if (!(await retireAbandonedRecoveryClaim(options, claimPath))) return undefined;
+          continue;
+        }
+        throw error;
+      }
+    } finally {
+      if (staged) {
+        await options.fileSystem
+          .rm(stagingPath, { recursive: true, force: true })
+          .catch(() => undefined);
+      }
+    }
+  }
+}
+
+async function releaseRecoveryClaim(
+  fileSystem: FileSystem,
+  lockPath: string,
+  claim: RecoveryClaim,
+): Promise<void> {
+  const current = await readOwner(fileSystem, claim.path);
+  if (current?.token !== claim.token) return;
+  const releasedPath = `${lockPath}/${RECOVERY_PREFIX}released-${claim.token}`;
+  const releasedStat = await pathStat(fileSystem, releasedPath);
+  if (releasedStat !== undefined) return;
+  const confirmed = await readOwner(fileSystem, claim.path);
+  if (confirmed?.token !== claim.token) return;
+  try {
+    // The immediately preceding claim-owner re-read fences this cleanup.
+    await fileSystem.rename(claim.path, releasedPath);
+  } catch (error) {
+    if (["ENOENT", "EEXIST", "ENOTEMPTY"].includes(errorCode(error) ?? "")) return;
+    throw error;
+  }
+  await fileSystem.rm(releasedPath, { recursive: true, force: true }).catch(() => undefined);
+}
+
+async function tryRecoverStaleLock(options: RecoveryOptions): Promise<boolean> {
   const { fileSystem, lockPath } = options;
   if (!(await lockDirectoryExists(fileSystem, lockPath))) return true;
   const observed = await readOwner(fileSystem, lockPath);
@@ -349,20 +477,27 @@ async function tryRecoverStaleLock(
     return false;
   }
 
-  if (!(await claimStaleRecovery(fileSystem, lockPath, observed.token))) return false;
-  const stalePath = `${lockPath}.stale-${observed.token}`;
-  await assertAbsentOrRejectSymlink(fileSystem, stalePath);
-  const confirmed = await readOwner(fileSystem, lockPath);
-  if (confirmed?.token !== observed.token) return false;
+  const claim = await acquireRecoveryClaim(options, observed);
+  if (claim === undefined) return false;
+  let moved = false;
   try {
-    // The immediately preceding owner re-read is the fence for this rename.
-    await fileSystem.rename(lockPath, stalePath);
-  } catch (error) {
-    if (["ENOENT", "EEXIST", "ENOTEMPTY"].includes(errorCode(error) ?? "")) return false;
-    throw error;
+    const stalePath = `${lockPath}.stale-${observed.token}`;
+    await assertAbsentOrRejectSymlink(fileSystem, stalePath);
+    const confirmed = await readOwner(fileSystem, lockPath);
+    if (confirmed?.token !== observed.token) return false;
+    try {
+      // The immediately preceding owner re-read is the fence for this rename.
+      await fileSystem.rename(lockPath, stalePath);
+      moved = true;
+    } catch (error) {
+      if (["ENOENT", "EEXIST", "ENOTEMPTY"].includes(errorCode(error) ?? "")) return false;
+      throw error;
+    }
+    await fileSystem.rm(stalePath, { recursive: true, force: true }).catch(() => undefined);
+    return true;
+  } finally {
+    if (!moved) await releaseRecoveryClaim(fileSystem, lockPath, claim);
   }
-  await fileSystem.rm(stalePath, { recursive: true, force: true }).catch(() => undefined);
-  return true;
 }
 
 class DirectoryLockHandle implements LockHandle {
@@ -488,6 +623,9 @@ export async function acquireDirectoryLock(options: LockOptions): Promise<LockHa
         now,
         pidProbe,
         staleMs,
+        pid,
+        processStartedAt,
+        randomToken,
       })
     ) {
       continue;
