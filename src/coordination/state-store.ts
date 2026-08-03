@@ -39,6 +39,14 @@ export interface BarrierInput {
   readonly createdAt: number;
 }
 
+export interface BarrierStartInput {
+  readonly leaseToken?: string;
+  readonly owner: ProcessIdentity;
+  readonly occurrenceToken: string;
+  readonly envelopedPrompt: string;
+  readonly startedAt: number;
+}
+
 export interface TranscriptMessage {
   readonly role: "user" | "assistant";
   readonly content: string;
@@ -401,20 +409,38 @@ export class SessionStateStore {
     });
   }
 
-  async markRunning(token: string, startedAt: number): Promise<void> {
-    assertTimestamp(startedAt, "barrier start");
+  async markRunning(input: BarrierStartInput): Promise<void> {
+    this.#assertLocalOwner(input.owner);
+    assertTimestamp(input.startedAt, "barrier start");
     await this.#withLock(async (lock) => {
-      const barrier = await this.#requireBarrierToken(token);
-      if (startedAt < barrier.createdAt) {
+      const barrier = await this.#requireBarrierToken(input.occurrenceToken);
+      if (
+        !sameOwner(barrier, input.owner) ||
+        barrier.envelopedPromptSha256 !== sha256Hex(input.envelopedPrompt)
+      ) {
+        throw new BarrierProofError("the running event does not match the pending barrier");
+      }
+      if (this.leasePath !== undefined) {
+        const lease = await this.#readLeaseRecord();
+        if (
+          lease === undefined ||
+          lease.token !== input.leaseToken ||
+          !sameOwner(lease, input.owner) ||
+          lease.expiresAt <= input.startedAt
+        ) {
+          throw new LeaseOwnershipError();
+        }
+      }
+      if (input.startedAt < barrier.createdAt) {
         throw new FileSafetyError("barrier start", "cannot precede barrier creation");
       }
       if (barrier.state === "running") {
-        if (barrier.startedAt !== startedAt) {
+        if (barrier.startedAt !== input.startedAt) {
           throw new BarrierProofError("the barrier already has a different start timestamp");
         }
         return;
       }
-      const running = parseBarrier({ ...barrier, state: "running", startedAt });
+      const running = parseBarrier({ ...barrier, state: "running", startedAt: input.startedAt });
       await this.#writeRecord(this.barrierPath, running, lock);
     });
   }

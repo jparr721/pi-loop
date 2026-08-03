@@ -421,11 +421,18 @@ describe("persisted dispatch barrier and proof rules", () => {
 
   it("transitions pending to running and clears only an exact settled event", async () => {
     const fixture = await persistedFixture();
-    await leaseAndBarrier(fixture.store);
-    await expect(fixture.store.markRunning("b".repeat(16), 2_000)).rejects.toBeInstanceOf(
-      BarrierTokenError,
-    );
-    await fixture.store.markRunning("a".repeat(16), 2_000);
+    const { lease } = await leaseAndBarrier(fixture.store);
+    const start = {
+      occurrenceToken: "a".repeat(16),
+      envelopedPrompt: prompt,
+      owner: ownerOne,
+      leaseToken: lease.token,
+      startedAt: 2_000,
+    };
+    await expect(
+      fixture.store.markRunning({ ...start, occurrenceToken: "b".repeat(16) }),
+    ).rejects.toBeInstanceOf(BarrierTokenError);
+    await fixture.store.markRunning(start);
     expect(await fixture.store.readBarrier()).toMatchObject({ state: "running", startedAt: 2_000 });
 
     await expect(
@@ -442,6 +449,73 @@ describe("persisted dispatch barrier and proof rules", () => {
       envelopedPrompt: prompt,
     });
     expect(await fixture.store.readBarrier()).toBeUndefined();
+  });
+
+  it("keeps the barrier pending when running correlation or ownership is wrong", async () => {
+    const fixture = await persistedFixture();
+    const { lease, barrier } = await leaseAndBarrier(fixture.store);
+    const start = {
+      occurrenceToken: barrier.occurrenceToken,
+      envelopedPrompt: prompt,
+      owner: ownerOne,
+      leaseToken: lease.token,
+      startedAt: 2_000,
+    };
+
+    await expect(
+      fixture.store.markRunning({ ...start, envelopedPrompt: `${prompt}!` }),
+    ).rejects.toBeInstanceOf(BarrierProofError);
+    expect(await fixture.store.readBarrier()).toEqual(barrier);
+
+    const foreignStore = new SessionStateStore({
+      agentDir: fixture.path,
+      sessionId: "session-1",
+      sessionFile: fixture.sessionFile,
+      pid: ownerTwo.pid,
+      processStartedAt: 2,
+      sleep: async () => undefined,
+    });
+    await expect(foreignStore.markRunning({ ...start, owner: ownerTwo })).rejects.toThrow();
+    expect(await fixture.store.readBarrier()).toEqual(barrier);
+
+    await expect(
+      fixture.store.markRunning({ ...start, leaseToken: "f".repeat(32) }),
+    ).rejects.toThrow(/current session lease/);
+    expect(await fixture.store.readBarrier()).toEqual(barrier);
+
+    await fixture.store.releaseLease(lease.token);
+    const replacement = await fixture.store.acquireOrRenewLease(ownerOne, 1_500);
+    if (replacement === undefined) throw new Error("expected replacement lease");
+    expect(replacement.token).not.toBe(lease.token);
+    await expect(fixture.store.markRunning(start)).rejects.toThrow(/current session lease/);
+    expect(await fixture.store.readBarrier()).toEqual(barrier);
+  });
+
+  it("rejects a current lease owner that does not own the pending barrier", async () => {
+    const fixture = await persistedFixture();
+    const { lease, barrier } = await leaseAndBarrier(fixture.store);
+    await fixture.store.releaseLease(lease.token);
+    const foreignStore = new SessionStateStore({
+      agentDir: fixture.path,
+      sessionId: "session-1",
+      sessionFile: fixture.sessionFile,
+      pid: ownerTwo.pid,
+      processStartedAt: 2,
+      sleep: async () => undefined,
+    });
+    const foreignLease = await foreignStore.acquireOrRenewLease(ownerTwo, 1_500);
+    if (foreignLease === undefined) throw new Error("expected foreign lease");
+
+    await expect(
+      foreignStore.markRunning({
+        occurrenceToken: barrier.occurrenceToken,
+        envelopedPrompt: prompt,
+        owner: ownerTwo,
+        leaseToken: foreignLease.token,
+        startedAt: 2_000,
+      }),
+    ).rejects.toBeInstanceOf(BarrierProofError);
+    expect(await fixture.store.readBarrier()).toEqual(barrier);
   });
 
   it("classifies pending uncertainty at five seconds without age-clearing it", async () => {
