@@ -1,4 +1,13 @@
-import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  open as openFile,
+  realpath,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
@@ -109,6 +118,80 @@ describe("maintenance prompt resolution", () => {
       await expect(
         resolveMaintenancePrompt({ projectDir, projectTrusted: false, agentDir }),
       ).rejects.toThrow("symbolic link");
+    } finally {
+      await other.cleanup();
+    }
+  });
+
+  it("rejects an ordinary .pi directory swapped between validation and prompt open", async () => {
+    const piDir = join(context.projectDir, ".pi");
+    const retiredPi = join(context.projectDir, "retired-pi");
+    const replacementPi = join(context.projectDir, "replacement-pi");
+    const promptPath = join(piDir, "loop.md");
+    await writeFile(promptPath, "validated instructions");
+    await mkdir(replacementPi);
+    await writeFile(join(replacementPi, "loop.md"), "swapped instructions");
+    let attacked = false;
+    let closed = false;
+    const raceContext: MaintenanceContext = {
+      ...context,
+      fileSystem: {
+        lstat,
+        realpath,
+        async open(path: string, flags: number) {
+          if (!attacked && path === promptPath) {
+            attacked = true;
+            await rename(piDir, retiredPi);
+            await rename(replacementPi, piDir);
+          }
+          const handle = await openFile(path, flags);
+          const close = handle.close.bind(handle);
+          handle.close = async () => {
+            closed = true;
+            await close();
+          };
+          return handle;
+        },
+      },
+    };
+
+    await expect(resolveMaintenancePrompt(raceContext)).rejects.toThrow("ancestor changed");
+    expect(attacked).toBe(true);
+    expect(closed).toBe(true);
+  });
+
+  it("rejects an ordinary agent root swapped between validation and prompt open", async () => {
+    const other = await temporaryProject();
+    try {
+      const projectDir = join(other.path, "project");
+      const agentDir = join(other.path, "agent");
+      const retiredAgent = join(other.path, "retired-agent");
+      const replacementAgent = join(other.path, "replacement-agent");
+      const promptPath = join(agentDir, "loop.md");
+      await Promise.all([mkdir(projectDir), mkdir(agentDir), mkdir(replacementAgent)]);
+      await writeFile(promptPath, "validated global instructions");
+      await writeFile(join(replacementAgent, "loop.md"), "swapped global instructions");
+      let attacked = false;
+      const raceContext: MaintenanceContext = {
+        projectDir,
+        projectTrusted: false,
+        agentDir,
+        fileSystem: {
+          lstat,
+          realpath,
+          async open(path: string, flags: number) {
+            if (!attacked && path === promptPath) {
+              attacked = true;
+              await rename(agentDir, retiredAgent);
+              await rename(replacementAgent, agentDir);
+            }
+            return openFile(path, flags);
+          },
+        },
+      };
+
+      await expect(resolveMaintenancePrompt(raceContext)).rejects.toThrow("ancestor changed");
+      expect(attacked).toBe(true);
     } finally {
       await other.cleanup();
     }
