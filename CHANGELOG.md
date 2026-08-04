@@ -1,0 +1,19 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.0] - 2026-08-03
+
+### Added
+
+- Fixed local-time cron scheduling with strict five-field validation, deterministic jitter, bounded expiry, one-shot and recurring jobs, and interval normalization for `/loop`.
+- Self-paced loops with exactly-once `ScheduleWakeup` decisions, optional replacement prompts, non-executable wakeup reasons, stop decisions, and a bounded omission fallback.
+- Authorized maintenance loops with live trusted-project, global, or built-in `loop.md` prompt resolution and hardened file handling.
+- Durable version-1 project storage with session binding, trust checks, atomic updates, backups, locks, corruption diagnostics, and explicit repair.
+- Per-session process leases and dispatch barriers with exact lifecycle correlation, quarantine of ambiguous delivery, and evidence-based reload recovery.
+- Pi tools `CronCreate`, `CronList`, `CronDelete`, and `ScheduleWakeup`; the `/loop` command; compact redacted rendering; footer status; and a bundled loop skill.
+- Release documentation, Node 20/22/24 CI, package allowlist/install/import smoke coverage, and local validation scripts.
+
+[0.1.0]: https://github.com/jparr721/pi-loop/releases/tag/v0.1.0

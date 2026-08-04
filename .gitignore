@@ -1,1 +1,14 @@
+node_modules/
+coverage/
+*.tgz
+
 .pi-subagents/
+.pi/scheduled_tasks.json*
+.pi/.scheduled_tasks.json.*
+
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
