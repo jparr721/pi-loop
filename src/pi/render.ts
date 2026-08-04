@@ -31,6 +31,7 @@ export interface ListedJobDetails {
   readonly nextRunAt: string;
   readonly expiresAt: string;
   readonly runCount: number;
+  readonly wakeupReason: string | null;
   readonly lastError: string | null;
 }
 
@@ -113,6 +114,7 @@ export function listedJobDetails(job: SchedulerJob, scheduler: SchedulerStatus):
     nextRunAt: iso(job.nextRunAt),
     expiresAt: iso(job.expiresAt),
     runCount: job.runCount,
+    wakeupReason: job.wakeupReason,
     lastError: job.lastError === null ? null : truncateUtf8(job.lastError, ERROR_PREVIEW_BYTES),
   };
 }
@@ -135,7 +137,17 @@ export function renderCronList(details: CronListDetails): string {
   return details.jobs
     .map(
       (job) =>
-        `${job.id} · ${job.humanSchedule} · ${job.state} · ${job.durable ? "durable" : "session-only"} · next ${job.nextRunAt} · ${job.prompt}`,
+        `${job.id} · ${job.humanSchedule} · ${job.state} · ${job.durable ? "durable" : "session-only"} · next ${job.nextRunAt} · ${job.prompt}${job.wakeupReason === null ? "" : ` · reason ${job.wakeupReason}`}`,
+    )
+    .join("\n");
+}
+
+export function renderCronListCompact(details: CronListDetails): string {
+  if (details.jobs.length === 0) return "No active pi-loop jobs.";
+  return details.jobs
+    .map(
+      (job) =>
+        `${job.id} · ${job.humanSchedule} · ${job.state} · ${job.durable ? "durable" : "session-only"} · next ${job.nextRunAt} · prompt [redacted]${job.wakeupReason === null ? "" : ` · reason ${job.wakeupReason}`}`,
     )
     .join("\n");
 }
@@ -160,7 +172,9 @@ export function renderToolCall(name: string, args: Record<string, unknown>): str
 }
 
 export function statusText(jobs: readonly SchedulerJob[], scheduler: SchedulerStatus): string {
-  if (jobs.length === 0 && scheduler.lastError === null) return "pi-loop · 0 active · idle";
+  if (jobs.length === 0 && scheduler.state === "idle" && scheduler.lastError === null) {
+    return "pi-loop · 0 active · idle";
+  }
   const nearest = [...jobs].sort(compareJobs)[0];
   const next = nearest === undefined ? "none" : iso(nearest.nextRunAt);
   const problem = scheduler.unconfirmedDispatch

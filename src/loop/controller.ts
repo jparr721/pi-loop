@@ -4,9 +4,11 @@ import type { TaskRepository } from "../repositories/contracts.js";
 const MIN_WAKEUP_DELAY_SECONDS = 60;
 const MAX_WAKEUP_DELAY_SECONDS = 3_600;
 const MAX_PROMPT_BYTES = 25_000;
+const MAX_REASON_BYTES = 2_000;
 
 export interface ScheduleWakeupInput {
   readonly delaySeconds?: number;
+  readonly reason?: string;
   readonly prompt?: string;
   readonly stop?: boolean;
 }
@@ -26,11 +28,13 @@ export type WakeupResult =
       readonly delaySeconds: number;
       readonly nextRunAt: number;
       readonly promptReplaced: boolean;
+      readonly reason: string | null;
       readonly alreadyRecorded: boolean;
     }
   | {
       readonly decision: "stopped";
       readonly jobId: string;
+      readonly reason: string | null;
       readonly alreadyRecorded: boolean;
     };
 
@@ -41,10 +45,12 @@ type RecordedWakeupResult =
       readonly delaySeconds: number;
       readonly nextRunAt: number;
       readonly promptReplaced: boolean;
+      readonly reason: string | null;
     }
   | {
       readonly decision: "stopped";
       readonly jobId: string;
+      readonly reason: string | null;
     };
 
 const decisions = new WeakMap<TaskRepository, Map<string, Promise<RecordedWakeupResult>>>();
@@ -83,11 +89,12 @@ function validateInput(input: ScheduleWakeupInput): void {
   if (typeof input !== "object" || input === null || Array.isArray(input)) {
     throw new TypeError("ScheduleWakeup input must be an object");
   }
-  const allowedFields = new Set(["delaySeconds", "prompt", "stop"]);
+  const allowedFields = new Set(["delaySeconds", "reason", "prompt", "stop"]);
   const unknownField = Object.keys(input).find((field) => !allowedFields.has(field));
   if (unknownField !== undefined) {
     throw new TypeError(`ScheduleWakeup input contains unknown field ${unknownField}`);
   }
+  validateBoundedString("reason", input.reason, MAX_REASON_BYTES);
   validateBoundedString("prompt", input.prompt, MAX_PROMPT_BYTES);
 
   if (input.stop !== undefined && input.stop !== true) {
@@ -143,7 +150,11 @@ async function recordDecision(
     await activeRun.repository.update(activeRun.jobId, (job) => {
       if (!matchesActiveIteration(job, activeRun)) return job;
       matched = true;
-      result = { decision: "stopped", jobId: activeRun.jobId };
+      result = {
+        decision: "stopped",
+        jobId: activeRun.jobId,
+        reason: input.reason ?? null,
+      };
       return null;
     });
   } else {
@@ -163,6 +174,7 @@ async function recordDecision(
         delaySeconds,
         nextRunAt,
         promptReplaced: input.prompt !== undefined,
+        reason: input.reason ?? null,
       };
       return {
         ...job,
@@ -171,7 +183,7 @@ async function recordDecision(
         nextScheduledAt: nextRunAt,
         nextRunAt,
         jitterMs: 0,
-        wakeupReason: null,
+        wakeupReason: input.reason ?? null,
         fallbackCount: 0,
         ...(input.prompt === undefined
           ? {}
@@ -221,5 +233,5 @@ export async function scheduleWakeup(
  * controller text is deliberately not suitable for storing back on the job.
  */
 export function buildSelfPacedPrompt(prompt: string, jobId: string): string {
-  return `${prompt}\n\n[pi-loop self-paced controller for task ${jobId}]\nThese controller instructions apply only to this model turn. Before ending the turn, make exactly one ScheduleWakeup decision. Its exact input schema is { delaySeconds?: number; prompt?: string; stop?: boolean }. Either call ScheduleWakeup with delaySeconds as an integer from 60 through 3600 (a replacement prompt is optional), or call ScheduleWakeup with { stop: true }. Do not make both decisions. If no valid decision is made, pi-loop applies its omission fallback policy.`;
+  return `${prompt}\n\n[pi-loop self-paced controller for task ${jobId}]\nThese controller instructions apply only to this model turn. Before ending the turn, make exactly one ScheduleWakeup decision. Its exact input schema is { delaySeconds?: number; reason?: string; prompt?: string; stop?: boolean }. Either call ScheduleWakeup with delaySeconds as an integer from 60 through 3600 (a non-executable status reason and replacement prompt are optional), or call ScheduleWakeup with { stop: true } (an optional reason is allowed). Do not make both decisions. If no valid decision is made, pi-loop applies its omission fallback policy.`;
 }

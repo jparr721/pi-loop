@@ -5,7 +5,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { parseLoopDuration } from "../cron/duration.js";
 import type { SchedulerJob } from "../domain/types.js";
-import { cronListDetails, renderCronList } from "./render.js";
+import { cronListDetails, renderCronListCompact } from "./render.js";
 import type { LoopCommandRuntime } from "./runtime.js";
 
 const JOB_ID = /^[0-9a-f]{8}$/;
@@ -139,7 +139,7 @@ export function registerLoopCommand(pi: ExtensionAPI, lookup: CommandRuntimeLook
             return;
           case "list": {
             const details = cronListDetails(await runtime.rawJobs(), runtime.schedulerStatus());
-            ctx.ui.notify(renderCronList(details), "info");
+            ctx.ui.notify(renderCronListCompact(details), "info");
             return;
           }
           case "cancel":

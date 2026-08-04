@@ -76,6 +76,7 @@ describe("ScheduleWakeup controller", () => {
       delaySeconds,
       nextRunAt: 2_000 + delaySeconds * 1_000,
       promptReplaced: false,
+      reason: null,
       alreadyRecorded: false,
     });
     expect(await run.repository.get("00000001")).toMatchObject({
@@ -96,6 +97,7 @@ describe("ScheduleWakeup controller", () => {
     [{ delaySeconds: 59 }, "60 through 3600"],
     [{ delaySeconds: 3_601 }, "60 through 3600"],
     [{ delaySeconds: 60.5 }, "integer"],
+    [{ delaySeconds: 60, reason: "é".repeat(1_001) }, "2,000 UTF-8 bytes"],
   ] as const)("rejects invalid decision %#", async (input, message) => {
     const run = await activeRun();
     await expect(scheduleWakeup(input, run.active)).rejects.toThrow(message);
@@ -103,16 +105,23 @@ describe("ScheduleWakeup controller", () => {
     expect(run.rescan).not.toHaveBeenCalled();
   });
 
-  it("rejects fields outside the exact ScheduleWakeup schema", async () => {
+  it("accepts a bounded non-executable reason and rejects fields outside the schema", async () => {
     const run = await activeRun();
+    const reason = "é".repeat(1_000);
+    await expect(scheduleWakeup({ delaySeconds: 60, reason }, run.active)).resolves.toMatchObject({
+      reason,
+    });
+    expect(await run.repository.get("00000001")).toMatchObject({ wakeupReason: reason });
+
+    const unknown = await activeRun();
     await expect(
       scheduleWakeup(
-        { delaySeconds: 60, reason: "not in the tool schema" } as Parameters<
+        { delaySeconds: 60, note: "not in the tool schema" } as Parameters<
           typeof scheduleWakeup
         >[0],
-        run.active,
+        unknown.active,
       ),
-    ).rejects.toThrow("unknown field reason");
+    ).rejects.toThrow("unknown field note");
   });
 
   it("is valid only for the matching awaiting self-paced iteration", async () => {
@@ -136,9 +145,10 @@ describe("ScheduleWakeup controller", () => {
 
   it("deletes on stop and returns the first concurrent decision on repeats", async () => {
     const stopped = await activeRun();
-    expect(await scheduleWakeup({ stop: true }, stopped.active)).toEqual({
+    expect(await scheduleWakeup({ stop: true, reason: "complete" }, stopped.active)).toEqual({
       decision: "stopped",
       jobId: "00000001",
+      reason: "complete",
       alreadyRecorded: false,
     });
     expect(await stopped.repository.get("00000001")).toBeUndefined();
@@ -324,7 +334,9 @@ describe("one-turn controller prompt", () => {
     expect(prompt).toContain("Review CI failures.");
     expect(prompt).toContain("only to this model turn");
     expect(prompt).toContain("ScheduleWakeup");
-    expect(prompt).toContain("{ delaySeconds?: number; prompt?: string; stop?: boolean }");
+    expect(prompt).toContain(
+      "{ delaySeconds?: number; reason?: string; prompt?: string; stop?: boolean }",
+    );
     expect(prompt).toContain("integer from 60 through 3600");
     expect(prompt).toContain("{ stop: true }");
     expect(prompt).toContain("00000001");

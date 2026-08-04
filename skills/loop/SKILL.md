@@ -20,7 +20,7 @@ Direct `CronCreate` defaults to `recurring: true` and `durable: false`. The `/lo
 During every self-paced iteration, make exactly one `ScheduleWakeup` call before ending the turn:
 
 ```json
-{ "delaySeconds": 300 }
+{ "delaySeconds": 300, "reason": "waiting for CI" }
 ```
 
 Optionally replace the next iteration's literal prompt:
@@ -32,10 +32,10 @@ Optionally replace the next iteration's literal prompt:
 Stop when the objective is complete or continued polling is no longer useful:
 
 ```json
-{ "stop": true }
+{ "stop": true, "reason": "objective complete" }
 ```
 
-The delay must be an integer from 60 through 3600 seconds. Do not provide `prompt` when stopping. Use `CronDelete` or `/loop cancel [id]` to cancel other jobs.
+The delay must be an integer from 60 through 3600 seconds. Optional `reason` text is status-only, capped at 2,000 UTF-8 bytes, and never becomes executable prompt input. Do not provide `prompt` when stopping. Use `CronDelete` or `/loop cancel [id]` to cancel other jobs.
 
 ## Prompt delivery
 

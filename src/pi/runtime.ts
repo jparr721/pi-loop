@@ -1,5 +1,6 @@
-import { realpath } from "node:fs/promises";
-import { resolve } from "node:path";
+import type { Stats } from "node:fs";
+import { lstat, realpath } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 import {
   getAgentDir,
   type ExtensionAPI,
@@ -9,9 +10,15 @@ import { humanizeCron, nextOccurrence } from "../cron/schedule.js";
 import { jitterFor } from "../cron/jitter.js";
 import { validateCron } from "../cron/validate.js";
 import { OnDemandLeader } from "../coordination/leader.js";
-import { currentProcessIdentity, SessionStateStore } from "../coordination/state-store.js";
+import {
+  BarrierProofError,
+  currentProcessIdentity,
+  SessionStateStore,
+  type ProcessIdentity,
+  type TranscriptMessage,
+} from "../coordination/state-store.js";
 import { newJobId } from "../domain/ids.js";
-import type { SchedulerJob } from "../domain/types.js";
+import type { DispatchBarrierV1, SchedulerJob } from "../domain/types.js";
 import { buildSelfPacedPrompt, scheduleWakeup } from "../loop/controller.js";
 import type { ScheduleWakeupInput, WakeupResult } from "../loop/controller.js";
 import { CompositeTaskRepository } from "../repositories/composite.js";
@@ -139,12 +146,105 @@ function validateCreateInput(input: CronCreateInput): Required<CronCreateInput> 
   };
 }
 
+function errorCode(error: unknown): string | undefined {
+  if (typeof error !== "object" || error === null || !("code" in error)) return undefined;
+  return typeof error.code === "string" ? error.code : undefined;
+}
+
+async function canonicalSessionFile(path: string): Promise<string> {
+  const canonicalParent = await realpath(dirname(path));
+  const canonicalPath = join(canonicalParent, basename(path));
+  let stat: Stats;
+  try {
+    stat = await lstat(canonicalPath);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return canonicalPath;
+    throw error;
+  }
+  if (stat.isSymbolicLink()) throw new Error("Pi session file must not be a symbolic link");
+  if (!stat.isFile()) throw new Error("Pi session file must be a regular file");
+  const resolvedFile = await realpath(canonicalPath);
+  if (resolvedFile !== canonicalPath) {
+    throw new Error("Pi session file must have a canonical final path");
+  }
+  return canonicalPath;
+}
+
+function messageContentText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const text: string[] = [];
+  for (const part of content) {
+    if (typeof part !== "object" || part === null) continue;
+    const candidate = part as Record<string, unknown>;
+    if (candidate.type === "text" && typeof candidate.text === "string") {
+      text.push(candidate.text);
+    }
+  }
+  return text.join("");
+}
+
+function recoveryTranscript(branch: readonly unknown[]): TranscriptMessage[] {
+  const transcript: TranscriptMessage[] = [];
+  for (const entry of branch) {
+    if (typeof entry !== "object" || entry === null) continue;
+    const record = entry as Record<string, unknown>;
+    const rawMessage = record.message ?? record;
+    if (typeof rawMessage !== "object" || rawMessage === null) continue;
+    const message = rawMessage as Record<string, unknown>;
+    if (message.role === "user") {
+      transcript.push({ role: "user", content: messageContentText(message.content) });
+      continue;
+    }
+    if (message.role !== "assistant") continue;
+    const terminal = ["stop", "length", "error", "aborted"].includes(
+      typeof message.stopReason === "string" ? message.stopReason : "",
+    );
+    transcript.push({
+      role: "assistant",
+      content: messageContentText(message.content),
+      terminal,
+    });
+  }
+  return transcript;
+}
+
+async function recoverBarrier(
+  store: SessionStateStore,
+  barrier: DispatchBarrierV1,
+  ctx: ExtensionContext,
+  owner: ProcessIdentity,
+): Promise<void> {
+  if (ctx.isIdle()) {
+    try {
+      await store.clearBarrier(barrier.occurrenceToken, {
+        kind: "terminal-transcript",
+        piIdle: true,
+        messages: recoveryTranscript(ctx.sessionManager.getBranch()),
+      });
+      return;
+    } catch (error) {
+      if (!(error instanceof BarrierProofError)) throw error;
+    }
+  }
+
+  try {
+    await store.clearBarrier(barrier.occurrenceToken, {
+      kind: "dead-owner",
+      requester: owner,
+    });
+  } catch (error) {
+    if (!(error instanceof BarrierProofError)) throw error;
+  }
+}
+
 async function canonicalIdentity(ctx: ExtensionContext): Promise<RuntimeIdentity> {
   const projectDir = await realpath(ctx.cwd);
   const configuredAgentDir = getAgentDir();
   const agentDir = await realpath(configuredAgentDir);
   const rawSessionFile = ctx.sessionManager.getSessionFile();
-  const sessionFile = rawSessionFile === undefined ? null : await realpath(rawSessionFile);
+  const sessionFile =
+    rawSessionFile === undefined ? null : await canonicalSessionFile(rawSessionFile);
   const sessionId = ctx.sessionManager.getSessionId();
   if (sessionId.length === 0) throw new Error("Pi session ID must be nonempty");
   return {
@@ -206,7 +306,12 @@ export class LoopRuntime implements LoopToolRuntime, LoopCommandRuntime {
       sessionId: identity.sessionId,
       sessionFile: identity.sessionFile,
     });
-    const leader = new OnDemandLeader({ store, owner: currentProcessIdentity() });
+    const owner = currentProcessIdentity();
+    const restoredBarrier = await store.readBarrier();
+    if (restoredBarrier !== undefined) {
+      await recoverBarrier(store, restoredBarrier, ctx, owner);
+    }
+    const leader = new OnDemandLeader({ store, owner });
     const dispatch = new PiDispatchPort(pi, {
       projectDir: identity.projectDir,
       projectTrusted: identity.projectTrusted,

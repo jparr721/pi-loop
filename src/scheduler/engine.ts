@@ -114,17 +114,33 @@ function envelopeMatches(barrier: DispatchBarrierV1, prompt: string): boolean {
   );
 }
 
+function contentText(content: unknown): string | undefined {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return undefined;
+  const text: string[] = [];
+  for (const part of content) {
+    if (typeof part !== "object" || part === null) continue;
+    const candidate = part as Record<string, unknown>;
+    if (candidate.type === "text" && typeof candidate.text === "string") {
+      text.push(candidate.text);
+    }
+  }
+  return text.length === 0 ? undefined : text.join("");
+}
+
 function directMessage(value: unknown): { role: string; content: string } | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   const record = value as Record<string, unknown>;
-  if (typeof record.role === "string" && typeof record.content === "string") {
-    return { role: record.role, content: record.content };
+  const directContent = contentText(record.content);
+  if (typeof record.role === "string" && directContent !== undefined) {
+    return { role: record.role, content: directContent };
   }
   const message = record.message;
   if (typeof message !== "object" || message === null) return undefined;
   const nested = message as Record<string, unknown>;
-  return typeof nested.role === "string" && typeof nested.content === "string"
-    ? { role: nested.role, content: nested.content }
+  const nestedContent = contentText(nested.content);
+  return typeof nested.role === "string" && nestedContent !== undefined
+    ? { role: nested.role, content: nestedContent }
     : undefined;
 }
 

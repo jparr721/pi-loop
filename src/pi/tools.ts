@@ -13,6 +13,7 @@ import {
   renderCronCreate,
   renderCronDelete,
   renderCronList,
+  renderCronListCompact,
   renderToolCall,
 } from "./render.js";
 
@@ -58,6 +59,9 @@ const ScheduleWakeupParameters = Type.Object(
   {
     delaySeconds: Type.Optional(
       Type.Integer({ minimum: 60, maximum: 3_600, description: "Delay before the next iteration" }),
+    ),
+    reason: Type.Optional(
+      Type.String({ description: "Non-executable status reason (maximum 2,000 UTF-8 bytes)" }),
     ),
     prompt: Type.Optional(
       Type.String({ description: "Replacement prompt for the next iteration" }),
@@ -118,7 +122,7 @@ export function registerLoopTools(pi: ExtensionAPI, lookup: RuntimeLookup): void
       return new CompactTextComponent("CronList");
     },
     renderResult(result) {
-      return new CompactTextComponent(resultText(result));
+      return new CompactTextComponent(renderCronListCompact(result.details as CronListDetails));
     },
   });
 
@@ -145,16 +149,17 @@ export function registerLoopTools(pi: ExtensionAPI, lookup: RuntimeLookup): void
     name: "ScheduleWakeup",
     label: "Schedule Wakeup",
     description:
-      "During the active self-paced pi-loop iteration, schedule the next turn in 60–3600 seconds, optionally replace its prompt, or stop with { stop: true }.",
+      "During the active self-paced pi-loop iteration, schedule the next turn in 60–3600 seconds, optionally record a non-executable reason or replace its prompt, or stop with { stop: true }.",
     promptSnippet: "Reschedule or stop an active self-paced loop",
     parameters: ScheduleWakeupParameters,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const runtime = lookup(ctx);
       const details = await runtime.scheduleWakeup(params);
+      const reason = details.reason === null ? "" : ` Reason: ${details.reason}`;
       const text =
         details.decision === "stopped"
-          ? `Stopped self-paced pi-loop job ${details.jobId}.`
-          : `Scheduled pi-loop job ${details.jobId} in ${details.delaySeconds} seconds${details.promptReplaced ? " with a replacement prompt" : ""}.`;
+          ? `Stopped self-paced pi-loop job ${details.jobId}.${reason}`
+          : `Scheduled pi-loop job ${details.jobId} in ${details.delaySeconds} seconds${details.promptReplaced ? " with a replacement prompt" : ""}.${reason}`;
       return textResult(text, details);
     },
     renderCall(args) {

@@ -1,4 +1,5 @@
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { spawn, type ChildProcess } from "node:child_process";
+import { mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
@@ -9,6 +10,7 @@ import type {
   ExtensionContext,
   ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
+import { SessionStateStore, type ProcessIdentity } from "../../src/coordination/state-store.js";
 import loopExtension from "../../src/index.js";
 
 interface FakeUI {
@@ -105,9 +107,15 @@ interface Fixture {
 }
 
 const roots: string[] = [];
+const children: ChildProcess[] = [];
 
 async function fixture(
-  options: { persisted?: boolean; trusted?: boolean; hasUI?: boolean } = {},
+  options: {
+    persisted?: boolean;
+    trusted?: boolean;
+    hasUI?: boolean;
+    sessionFileExists?: boolean;
+  } = {},
 ): Promise<Fixture> {
   const root = join(tmpdir(), `pi-loop-contract-${randomUUID()}`);
   const projectDir = join(root, "project");
@@ -115,7 +123,9 @@ async function fixture(
   await mkdir(projectDir, { recursive: true });
   await mkdir(agentDir, { recursive: true });
   const sessionFile = options.persisted === false ? undefined : join(root, "session.jsonl");
-  if (sessionFile !== undefined) await writeFile(sessionFile, "", "utf8");
+  if (sessionFile !== undefined && options.sessionFileExists !== false) {
+    await writeFile(sessionFile, "", "utf8");
+  }
   roots.push(root);
   process.env.PI_CODING_AGENT_DIR = agentDir;
 
@@ -159,7 +169,13 @@ async function settleLastDispatch(value: Fixture): Promise<void> {
   );
   value.branch.push({
     type: "message",
-    message: { role: "user", content: envelope },
+    message: {
+      role: "user",
+      content: [
+        { type: "image", data: "ignored" },
+        { type: "text", text: envelope },
+      ],
+    },
   });
   await value.api.emit("agent_settled", {}, value.ctx);
 }
@@ -195,6 +211,32 @@ function resultJobs(result: FakeToolResult): Array<Record<string, unknown>> {
   return jobs as Array<Record<string, unknown>>;
 }
 
+async function seedBarrier(
+  value: Fixture,
+  owner: ProcessIdentity,
+  envelope: string,
+): Promise<void> {
+  if (value.sessionFile === undefined) throw new Error("seed barrier requires a persisted session");
+  const createdAt = Date.now() - 20_000;
+  const store = new SessionStateStore({
+    agentDir: await realpath(value.agentDir),
+    sessionId: "contract-session",
+    sessionFile: await realpath(value.sessionFile),
+    pid: owner.pid,
+    processStartedAt: 0,
+  });
+  const lease = await store.acquireOrRenewLease(owner, createdAt);
+  if (lease === undefined) throw new Error("could not seed lease");
+  await store.createBarrier({
+    leaseToken: lease.token,
+    owner,
+    taskId: "00000001",
+    occurrenceToken: "1".repeat(16),
+    envelopedPrompt: envelope,
+    createdAt,
+  });
+}
+
 async function command(value: Fixture, args: string): Promise<void> {
   const found = value.api.commands.get("loop");
   if (found === undefined) throw new Error("missing /loop");
@@ -203,6 +245,7 @@ async function command(value: Fixture, args: string): Promise<void> {
 
 afterEach(async () => {
   delete process.env.PI_CODING_AGENT_DIR;
+  for (const child of children.splice(0)) child.kill("SIGKILL");
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 
@@ -235,9 +278,40 @@ describe.sequential("Pi extension contract", () => {
     ]);
     expect(Object.keys(schemas[1]?.properties ?? {})).toEqual([]);
     expect(Object.keys(schemas[2]?.properties ?? {})).toEqual(["id"]);
-    expect(Object.keys(schemas[3]?.properties ?? {})).toEqual(["delaySeconds", "prompt", "stop"]);
+    expect(Object.keys(schemas[3]?.properties ?? {})).toEqual([
+      "delaySeconds",
+      "reason",
+      "prompt",
+      "stop",
+    ]);
     expect(value.api.handlers.has("session_start")).toBe(true);
     expect(value.api.sent).toEqual([]);
+  });
+
+  it("starts a fresh persisted session before Pi creates its session file", async () => {
+    const value = await fixture({ sessionFileExists: false });
+    await start(value);
+
+    await command(value, "5m fresh persisted loop");
+    expect(value.api.sent).toHaveLength(1);
+    expect(resultJobs(await execute(value, "CronList", {}))[0]?.durable).toBe(true);
+    await shutdown(value);
+  });
+
+  it("rejects an existing symlink or non-regular final session path", async () => {
+    const linked = await fixture();
+    if (linked.sessionFile === undefined) throw new Error("missing session path");
+    const target = join(linked.root, "target.jsonl");
+    await writeFile(target, "", "utf8");
+    await rm(linked.sessionFile);
+    await symlink(target, linked.sessionFile);
+    await expect(start(linked)).rejects.toThrow(/symbolic link/i);
+
+    const directory = await fixture();
+    if (directory.sessionFile === undefined) throw new Error("missing session path");
+    await rm(directory.sessionFile);
+    await mkdir(directory.sessionFile);
+    await expect(start(directory)).rejects.toThrow(/regular file/i);
   });
 
   it("creates, lists in schedule order with redaction, and deletes session-only cron jobs", async () => {
@@ -269,6 +343,30 @@ describe.sequential("Pi extension contract", () => {
     const deleted = await execute(value, "CronDelete", { id: createdId });
     expect(deleted.details).toEqual({ id: createdId, deleted: true });
     await expect(execute(value, "CronDelete", { id: "not-an-id" })).rejects.toThrow(/id/i);
+    await shutdown(value);
+  });
+
+  it("redacts even short prompts from default list UI rendering", async () => {
+    const value = await fixture({ persisted: false });
+    await start(value);
+    const secret = "s3cr3t";
+    await execute(value, "CronCreate", { cron: "*/5 * * * *", prompt: secret });
+
+    const listed = await execute(value, "CronList", {});
+    const renderResult = tool(value, "CronList").renderResult;
+    if (renderResult === undefined) throw new Error("CronList has no result renderer");
+    const component = renderResult(
+      listed as never,
+      { expanded: false, isPartial: false },
+      {} as never,
+      {} as never,
+    );
+    expect(component.render(1_000).join("\n")).not.toContain(secret);
+    expect(component.render(1_000).join("\n")).toContain("[redacted]");
+
+    await command(value, "list");
+    expect(value.ui.notifications.at(-1)?.message).not.toContain(secret);
+    expect(value.ui.notifications.at(-1)?.message).toContain("[redacted]");
     await shutdown(value);
   });
 
@@ -398,16 +496,107 @@ describe.sequential("Pi extension contract", () => {
     );
     expect(JSON.stringify(injected)).toContain("ScheduleWakeup");
 
-    const decision = await execute(value, "ScheduleWakeup", { delaySeconds: 60, prompt: "next" });
-    expect(decision.details).toMatchObject({ decision: "scheduled", delaySeconds: 60 });
+    const decision = await execute(value, "ScheduleWakeup", {
+      delaySeconds: 60,
+      reason: "waiting for deployment",
+      prompt: "next",
+    });
+    expect(decision.details).toMatchObject({
+      decision: "scheduled",
+      delaySeconds: 60,
+      reason: "waiting for deployment",
+    });
+    expect(resultJobs(await execute(value, "CronList", {}))[0]?.wakeupReason).toBe(
+      "waiting for deployment",
+    );
     await expect(execute(value, "ScheduleWakeup", { prompt: "invalid" })).rejects.toThrow();
 
     value.branch.push({
       type: "message",
-      message: { role: "user", content: envelope },
+      message: { role: "user", content: [{ type: "text", text: envelope }] },
     });
     await value.api.emit("agent_settled", {}, value.ctx);
     await shutdown(value);
+  });
+
+  it("clears a restored completed barrier only from idle terminal transcript proof", async () => {
+    const value = await fixture();
+    const envelope = `[pi-loop task 00000001 occurrence ${"1".repeat(16)}]\ncompleted work`;
+    await seedBarrier(
+      value,
+      { processInstanceId: "11111111-1111-4111-8111-111111111111", pid: 999_999 },
+      envelope,
+    );
+    value.branch.push(
+      {
+        type: "message",
+        message: { role: "user", content: [{ type: "text", text: envelope }] },
+      },
+      {
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "done" }],
+          stopReason: "stop",
+        },
+      },
+    );
+
+    await start(value);
+    await command(value, "new work after transcript recovery");
+    expect(value.api.sent).toHaveLength(1);
+    await shutdown(value);
+  });
+
+  it("clears a restored barrier only after distinct-process ESRCH proof", async () => {
+    const value = await fixture();
+    const envelope = `[pi-loop task 00000001 occurrence ${"1".repeat(16)}]\nowner died`;
+    await seedBarrier(
+      value,
+      { processInstanceId: "22222222-2222-4222-8222-222222222222", pid: 999_998 },
+      envelope,
+    );
+
+    await start(value);
+    await command(value, "new work after dead owner");
+    expect(value.api.sent).toHaveLength(1);
+    await shutdown(value);
+  });
+
+  it("keeps ambiguous and live restored owners paused with non-idle status", async () => {
+    const ambiguous = await fixture();
+    const ambiguousEnvelope = `[pi-loop task 00000001 occurrence ${"1".repeat(16)}]\nambiguous`;
+    await seedBarrier(
+      ambiguous,
+      { processInstanceId: "33333333-3333-4333-8333-333333333333", pid: process.pid },
+      ambiguousEnvelope,
+    );
+    await start(ambiguous);
+    expect(ambiguous.ui.statuses.at(-1)?.text).toContain("paused");
+    expect(ambiguous.ui.statuses.at(-1)?.text).not.toContain("· idle");
+    await command(ambiguous, "blocked ambiguous work");
+    expect(ambiguous.api.sent).toEqual([]);
+    await shutdown(ambiguous);
+
+    const live = await fixture();
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"]);
+    children.push(child);
+    await new Promise<void>((resolveSpawn, reject) => {
+      child.once("spawn", resolveSpawn);
+      child.once("error", reject);
+    });
+    if (child.pid === undefined) throw new Error("child has no PID");
+    const liveEnvelope = `[pi-loop task 00000001 occurrence ${"1".repeat(16)}]\nlive`;
+    await seedBarrier(
+      live,
+      { processInstanceId: "44444444-4444-4444-8444-444444444444", pid: child.pid },
+      liveEnvelope,
+    );
+    await start(live);
+    expect(live.ui.statuses.at(-1)?.text).toContain("paused");
+    await command(live, "blocked live work");
+    expect(live.api.sent).toEqual([]);
+    await shutdown(live);
   });
 
   it("reconstructs a pending durable dispatch across reload without duplicate delivery", async () => {
@@ -427,7 +616,10 @@ describe.sequential("Pi extension contract", () => {
       { prompt: envelope, systemPrompt: "base", systemPromptOptions: {} },
       value.ctx,
     );
-    value.branch.push({ type: "message", message: { role: "user", content: envelope } });
+    value.branch.push({
+      type: "message",
+      message: { role: "user", content: [{ type: "text", text: envelope }] },
+    });
     await value.api.emit("agent_settled", {}, value.ctx);
     await command(value, "new self-paced work");
     expect(value.api.sent).toHaveLength(2);
