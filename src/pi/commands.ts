@@ -108,12 +108,16 @@ async function repairStorage(
   if (ctx.hasUI) {
     const accepted = await ctx.ui.confirm(
       "Repair pi-loop storage?",
-      `Restore validated backup ${preview.sourcePath} to ${preview.destinationPath}? The invalid primary will be retained as a diagnostic.`,
+      `Restore validated backup ${preview.sourcePath} to ${preview.destinationPath}? Any invalid primary will be retained as a diagnostic.`,
     );
     if (!accepted) return "Repair dismissed.";
   }
   const result = await runtime.repair();
-  return `Repaired pi-loop storage from ${result.sourcePath}. Invalid data saved to ${result.diagnosticPath ?? "a diagnostic file"}.`;
+  const diagnostic =
+    result.diagnosticPath === null
+      ? " No invalid primary was present."
+      : ` Invalid data saved to ${result.diagnosticPath}.`;
+  return `Repaired pi-loop storage from ${result.sourcePath}.${diagnostic}`;
 }
 
 export type CommandRuntimeLookup = (ctx: ExtensionContext) => LoopCommandRuntime;

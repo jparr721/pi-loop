@@ -4,7 +4,7 @@
 
 ## Requirements and installation
 
-- Node.js 20 or newer.
+- Node.js 22.19.0 or newer.
 - A Pi release with package, extension, skill, tool, project-trust, and session lifecycle APIs. This release is validated against `@earendil-works/pi-coding-agent` 0.83.0.
 
 Pi packages execute code with the same system access as Pi. Review this repository, especially `src/index.ts`, `src/pi/`, `src/scheduler/`, and `skills/loop/SKILL.md`, before installing it.
@@ -205,7 +205,7 @@ npm run pack:check
 npm test -- tests/integration/package-smoke.test.ts
 ```
 
-The package smoke test packs the release, checks its allowlist, installs it in a temporary npm project, verifies Pi resource paths, compiles and imports a pure module to Node 20-compatible JavaScript, and makes no model call.
+The package smoke test packs the release, checks its allowlist, installs it with Pi 0.83.0 and its peers in a temporary npm project, then uses Pi's extension discovery and loader to verify the registered command and tools without a model call.
 
 ## License
 

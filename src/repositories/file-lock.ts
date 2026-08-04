@@ -12,6 +12,8 @@ const NO_FOLLOW = constants.O_NOFOLLOW ?? 0;
 const PROCESS_STARTED_AT = Math.max(0, Math.trunc(Date.now() - process.uptime() * 1_000));
 
 export interface FileStat {
+  readonly dev: number;
+  readonly ino: number;
   readonly size: number;
   readonly mode: number;
   isFile(): boolean;

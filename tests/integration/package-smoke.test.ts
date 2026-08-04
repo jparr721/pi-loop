@@ -1,8 +1,8 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -46,7 +46,7 @@ async function exists(path: string): Promise<boolean> {
 }
 
 describe("release package", () => {
-  it("packs, installs, imports pure code, and resolves every Pi resource without a model call", async () => {
+  it("packs, installs, discovers, and loads the extension through Pi without a model call", async () => {
     const packed = await run("npm", ["pack", "--json"], projectRoot);
     const results = JSON.parse(packed.stdout) as PackResult[];
     expect(results).toHaveLength(1);
@@ -96,58 +96,58 @@ describe("release package", () => {
         "--no-fund",
         "--no-package-lock",
         "--omit=dev",
-        "--omit=peer",
         tarball,
+        "@earendil-works/pi-ai@0.83.0",
+        "@earendil-works/pi-coding-agent@0.83.0",
       ],
       installRoot,
     );
 
     const installedRoot = join(installRoot, "node_modules", "pi-loop");
     const manifest = JSON.parse(await readFile(join(installedRoot, "package.json"), "utf8")) as {
+      engines: { node: string };
       pi: PiManifest;
     };
+    expect(manifest.engines.node).toBe(">=22.19.0");
     for (const resource of [...manifest.pi.extensions, ...manifest.pi.skills]) {
       expect(resource).toMatch(/^\.\//);
       expect(await exists(resolve(installedRoot, resource))).toBe(true);
     }
+    for (const packageName of ["@earendil-works/pi-ai", "@earendil-works/pi-coding-agent"]) {
+      const peerManifest = JSON.parse(
+        await readFile(join(installRoot, "node_modules", packageName, "package.json"), "utf8"),
+      ) as { version: string };
+      expect(peerManifest.version).toBe("0.83.0");
+    }
 
-    const compiledRoot = join(installRoot, "compiled");
-    await run(
-      process.execPath,
-      [
-        join(projectRoot, "node_modules", "typescript", "bin", "tsc"),
-        "--pretty",
-        "false",
-        "--target",
-        "ES2022",
-        "--module",
-        "NodeNext",
-        "--moduleResolution",
-        "NodeNext",
-        "--types",
-        "node",
-        "--typeRoots",
-        join(projectRoot, "node_modules", "@types"),
-        "--rootDir",
-        join(installedRoot, "src"),
-        "--outDir",
-        compiledRoot,
-        join(installedRoot, "src", "domain", "ids.ts"),
-      ],
-      installRoot,
-    );
-    const idsModule = pathToFileURL(join(compiledRoot, "domain", "ids.js")).href;
-    const imported = await run(
+    const projectDir = join(installRoot, "project");
+    const agentDir = join(installRoot, "agent");
+    const extensionsDir = join(agentDir, "extensions");
+    await mkdir(projectDir);
+    await mkdir(extensionsDir, { recursive: true });
+    await symlink(installedRoot, join(extensionsDir, "pi-loop"), "dir");
+    const loaded = await run(
       process.execPath,
       [
         "--input-type=module",
         "--eval",
-        `const { sha256Hex } = await import(${JSON.stringify(idsModule)}); process.stdout.write(sha256Hex("pi-loop"));`,
+        `
+          import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
+          const result = await discoverAndLoadExtensions([], ${JSON.stringify(projectDir)}, ${JSON.stringify(agentDir)});
+          if (result.errors.length > 0) throw new Error(JSON.stringify(result.errors));
+          if (result.extensions.length !== 1) throw new Error(\`expected one extension, got \${result.extensions.length}\`);
+          const extension = result.extensions[0];
+          process.stdout.write(JSON.stringify({
+            commands: [...extension.commands.keys()].sort(),
+            tools: [...extension.tools.keys()].sort(),
+          }));
+        `,
       ],
       installRoot,
     );
-    expect(imported.stdout).toBe(
-      "c15b26be653185a4b709cb7a47b3a55c976aa24df69d2705091e9d30453f492d",
-    );
-  }, 120_000);
+    expect(JSON.parse(loaded.stdout)).toEqual({
+      commands: ["loop"],
+      tools: ["CronCreate", "CronDelete", "CronList", "ScheduleWakeup"],
+    });
+  }, 180_000);
 });

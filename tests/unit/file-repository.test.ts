@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { lstat, mkdir, readFile, readdir, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -445,6 +445,34 @@ describe("FileTaskRepository durable transactions", () => {
     expect(await paths.repository.list()).toHaveLength(1);
   });
 
+  it("atomically repairs a missing primary from a validated backup without a diagnostic", async () => {
+    const paths = await fixture();
+    await paths.repository.create(durableJob("00000001", paths.sessionFile));
+    await paths.repository.create(durableJob("00000002", paths.sessionFile));
+    const backupBytes = await readFile(paths.backup);
+    await rm(paths.primary);
+
+    const preview = await paths.repository.repairFromBackup(false);
+    expect(preview).toEqual({
+      repaired: false,
+      sourcePath: paths.backup,
+      destinationPath: paths.primary,
+      diagnosticPath: null,
+    });
+    await expect(lstat(paths.primary)).rejects.toMatchObject({ code: "ENOENT" });
+
+    const result = await paths.repository.repairFromBackup(true);
+    expect(result).toEqual({
+      repaired: true,
+      sourcePath: paths.backup,
+      destinationPath: paths.primary,
+      diagnosticPath: null,
+    });
+    expect(await readFile(paths.primary)).toEqual(backupBytes);
+    expect(await readFile(paths.backup)).toEqual(backupBytes);
+    expect(await paths.repository.list()).toHaveLength(1);
+  });
+
   it("streams an oversized corrupt primary to diagnostics during explicit repair", async () => {
     const paths = await fixture();
     await paths.repository.create(durableJob("00000001", paths.sessionFile));
@@ -551,6 +579,65 @@ describe("filesystem path safety", () => {
     ).rejects.toBeInstanceOf(FileSafetyError);
     expect(await readFile(outside, "utf8")).toBe("untouched");
   });
+
+  it.each(["symlink", "directory"] as const)(
+    "rejects a %s .pi swap during temp creation before writing prompt data",
+    async (replacement) => {
+      const paths = await fixture();
+      await paths.repository.create(durableJob("00000001", paths.sessionFile));
+      const originalPrimaryBytes = await readFile(paths.primary);
+      const originalPiDir = join(paths.path, ".pi-original");
+      const redirectedDir = join(paths.path, "redirected");
+      await mkdir(redirectedDir);
+      let attacked = false;
+      const redirectedWrites: Buffer[] = [];
+      const fileSystem: FileSystem = {
+        ...nodeFileSystem,
+        async open(path, flags, mode) {
+          const isPrimaryTemp = path.includes(".primary.tmp-");
+          if (!attacked && isPrimaryTemp && (flags & constants.O_CREAT) !== 0) {
+            attacked = true;
+            await rename(paths.piDir, originalPiDir);
+            if (replacement === "symlink") {
+              await symlink(redirectedDir, paths.piDir, "dir");
+            } else {
+              await mkdir(paths.piDir, { mode: 0o700 });
+            }
+          }
+          const handle = await nodeFileSystem.open(path, flags, mode);
+          if (!attacked || !isPrimaryTemp) return handle;
+          return {
+            ...handle,
+            async writeFile(data) {
+              redirectedWrites.push(Buffer.from(data));
+              await handle.writeFile(data);
+            },
+          };
+        },
+      };
+      const repository = new FileTaskRepository({
+        projectDir: paths.path,
+        sessionId: paths.sessionId,
+        sessionFile: paths.sessionFile,
+        advance: removeAfterClaim,
+        fileSystem,
+        randomToken: () => "e".repeat(32),
+      });
+      const secret = `redirect-race-secret-${replacement}`;
+
+      await expect(
+        repository.create(durableJob("00000002", paths.sessionFile, { prompt: secret })),
+      ).rejects.toBeInstanceOf(FileSafetyError);
+      expect(attacked).toBe(true);
+      expect(redirectedWrites).toEqual([]);
+      expect(await readFile(join(originalPiDir, "scheduled_tasks.json"))).toEqual(
+        originalPrimaryBytes,
+      );
+      const replacementDir = replacement === "symlink" ? redirectedDir : paths.piDir;
+      const redirectedEntries = await readdir(replacementDir);
+      expect(redirectedEntries).toEqual([]);
+    },
+  );
 
   it("rejects a symlink injected at a generated temp target without following it", async () => {
     const paths = await fixture();

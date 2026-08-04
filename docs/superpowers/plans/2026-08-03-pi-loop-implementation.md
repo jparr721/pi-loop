@@ -6,11 +6,11 @@
 
 **Architecture:** Pure cron/domain modules feed memory and transactional file repositories. A scheduler engine coordinates due-occurrence claims through per-session leases and persisted dispatch barriers, while a thin Pi adapter owns lifecycle events, tools, commands, status UI, and message correlation. Filesystem, clock, timer, PID-liveness, random, and Pi APIs stay behind interfaces so tests need neither sleeps nor model calls.
 
-**Tech Stack:** TypeScript 5, Node.js 20+, Pi extension APIs, `cron-parser`, Zod, Vitest, and Biome; npm lockfile; GitHub Actions on Node 20/22/24.
+**Tech Stack:** TypeScript 5, Node.js 22.19.0+, Pi extension APIs, `cron-parser`, Zod, Vitest, and Biome; npm lockfile; GitHub Actions on Node 22.19.0/24.
 
 ## Global Constraints
 
-- Runtime minimum is Node.js 20; CI covers Node 20, 22, and 24.
+- Runtime minimum is Node.js 22.19.0 to match Pi 0.83; CI covers Node 22.19.0 and 24.
 - The package is ESM, MIT licensed, public, GitHub-distributed, and initially not published to npm.
 - Pi core packages are `peerDependencies` with `"*"` ranges and are never bundled.
 - Durable tasks live only at `<project>/.pi/scheduled_tasks.json`; coordination state lives under Pi's resolved `<agentDir>/state/pi-loop/`.
@@ -103,7 +103,7 @@ Use `package.json` with this public contract:
   "private": false,
   "type": "module",
   "license": "MIT",
-  "engines": { "node": ">=20" },
+  "engines": { "node": ">=22.19.0" },
   "files": ["src", "skills", "README.md", "LICENSE", "CHANGELOG.md"],
   "pi": { "extensions": ["./src/index.ts"], "skills": ["./skills"] },
   "scripts": {
@@ -554,7 +554,7 @@ git commit -m "feat: expose pi loop tools and commands"
 
 - [ ] **Step 1: Write the failing package smoke test**
 
-The test must run `npm pack --json`, inspect the tarball list for extension/skill/docs/license and absence of tests/state/secrets, install the tarball into a temporary npm project, import pure modules under Node 20-compatible syntax, and validate `package.json.pi` resource paths exist.
+The test must run `npm pack --json`, inspect the tarball list for extension/skill/docs/license and absence of tests/state/secrets, install the tarball with Pi 0.83 and its peers into a temporary npm project, validate `package.json.pi` resource paths, and use Pi's real extension discovery/loader without a model call.
 
 - [ ] **Step 2: Run and verify red**
 
@@ -567,7 +567,7 @@ Document pinned install `pi install git:github.com/jparr721/pi-loop@v0.1.0`, all
 
 - [ ] **Step 4: Add CI and ignore rules**
 
-GitHub Actions checks out with npm cache, runs `npm ci`, `npm run check`, and `npm run pack:check` on Node 20/22/24. Ignore `node_modules/`, coverage, tarballs, editor files, and `.pi-subagents/`, but do not silently alter consuming projects' ignore files.
+GitHub Actions checks out with npm cache, runs `npm ci`, `npm run check`, and `npm run pack:check` on Node 22.19.0 and 24. Ignore `node_modules/`, coverage, tarballs, editor files, and `.pi-subagents/`, but do not silently alter consuming projects' ignore files.
 
 - [ ] **Step 5: Verify the complete local package**
 

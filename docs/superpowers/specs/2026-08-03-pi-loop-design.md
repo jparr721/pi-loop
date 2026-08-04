@@ -535,7 +535,7 @@ An isolated `PI_CODING_AGENT_DIR` installs the tagged Git source and verifies ex
 
 ## CI and release
 
-GitHub Actions runs formatting, linting, strict typecheck, unit tests, integration tests, and package validation on Node 20, 22, and 24. The package declares Node 20 as its minimum. Tests must not require credentials, live model calls, or wall-clock sleeps.
+GitHub Actions runs formatting, linting, strict typecheck, unit tests, integration tests, and package validation on Node 22.19.0 and 24. The package declares Node 22.19.0 as its minimum to match Pi 0.83. Tests must not require credentials, live model calls, or wall-clock sleeps.
 
 Release sequence:
 

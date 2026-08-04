@@ -67,6 +67,17 @@ export class RepairError extends Error {
   }
 }
 
+interface DirectoryIdentity {
+  readonly path: string;
+  readonly dev: number;
+  readonly ino: number;
+}
+
+interface StorageIdentity {
+  readonly project: DirectoryIdentity;
+  readonly pi: DirectoryIdentity;
+}
+
 interface ReadFile {
   document: TaskFileV1;
   bytes: Buffer;
@@ -293,26 +304,29 @@ export class FileTaskRepository implements TaskRepository {
   }
 
   async repairFromBackup(confirm: boolean): Promise<RepairResult> {
-    await this.#prepareStorage(true);
+    const storage = await this.#prepareStorage(true);
+    if (storage === undefined) throw new FileSafetyError(this.#piDir, "storage disappeared");
     const lock = await this.#acquireLock();
     let restoreTemp: string | undefined;
     let diagnosticTemp: string | undefined;
     try {
+      await this.#assertStorageIdentity(storage);
       await this.#assertProtectedPaths();
       const primaryStat = await this.#pathStat(this.#primaryPath);
-      if (primaryStat === undefined)
-        throw new RepairError("repair requires an invalid primary file");
-      this.#assertRegularStat(this.#primaryPath, primaryStat);
-
-      let primaryInvalid = false;
-      try {
-        await this.#readDocument(this.#primaryPath, true);
-      } catch (error) {
-        if (!(error instanceof FileCorruptionError)) throw error;
-        primaryInvalid = true;
+      const primaryMissing = primaryStat === undefined;
+      if (!primaryMissing) {
+        this.#assertRegularStat(this.#primaryPath, primaryStat);
+        let primaryInvalid = false;
+        try {
+          await this.#readDocument(this.#primaryPath, true);
+        } catch (error) {
+          if (!(error instanceof FileCorruptionError)) throw error;
+          primaryInvalid = true;
+        }
+        if (!primaryInvalid) {
+          throw new RepairError("repair is unavailable while the primary is valid");
+        }
       }
-      if (!primaryInvalid)
-        throw new RepairError("repair is unavailable while the primary is valid");
 
       let backup: ReadFile;
       try {
@@ -330,21 +344,32 @@ export class FileTaskRepository implements TaskRepository {
         destinationPath: this.#primaryPath,
         diagnosticPath: null,
       };
+      await this.#assertStorageIdentity(storage);
       if (!confirm) return preview;
 
       restoreTemp = this.#temporaryPath("repair");
-      await this.#writeTemp(restoreTemp, backup.bytes);
-      diagnosticTemp = this.#temporaryPath("diagnostic");
-      await this.#copyToTemp(this.#primaryPath, diagnosticTemp);
-      const diagnosticPath = await this.#diagnosticPath();
-      await this.#assertAbsentTarget(diagnosticPath);
-      await this.#assertTempSource(diagnosticTemp);
-      await lock.assertOwner();
-      await this.#fileSystem.rename(diagnosticTemp, diagnosticPath);
-      diagnosticTemp = undefined;
-      await this.#assertReplaceTarget(this.#primaryPath, true);
+      await this.#writeTemp(restoreTemp, backup.bytes, storage);
+      let diagnosticPath: string | null = null;
+      if (!primaryMissing) {
+        diagnosticTemp = this.#temporaryPath("diagnostic");
+        await this.#assertStorageIdentity(storage);
+        await this.#copyToTemp(this.#primaryPath, diagnosticTemp, storage);
+        diagnosticPath = await this.#diagnosticPath();
+        await this.#assertAbsentTarget(diagnosticPath);
+        await this.#assertTempSource(diagnosticTemp);
+        await lock.assertOwner();
+        await this.#assertStorageIdentity(storage);
+        await this.#fileSystem.rename(diagnosticTemp, diagnosticPath);
+        diagnosticTemp = undefined;
+      }
+      if (primaryMissing) {
+        await this.#assertAbsentTarget(this.#primaryPath);
+      } else {
+        await this.#assertReplaceTarget(this.#primaryPath, true);
+      }
       await this.#assertTempSource(restoreTemp);
       await lock.assertOwner();
+      await this.#assertStorageIdentity(storage);
       await this.#fileSystem.rename(restoreTemp, this.#primaryPath);
       restoreTemp = undefined;
       await this.#flushDirectoryBestEffort();
@@ -377,13 +402,15 @@ export class FileTaskRepository implements TaskRepository {
   }
 
   async #mutate<T>(operation: (document: TaskFileV1) => Mutation<T>): Promise<T> {
-    await this.#prepareStorage(true);
+    const storage = await this.#prepareStorage(true);
+    if (storage === undefined) throw new FileSafetyError(this.#piDir, "storage disappeared");
     const lock = await this.#acquireLock();
     let primaryTemp: string | undefined;
     let backupTemp: string | undefined;
     try {
+      await this.#assertStorageIdentity(storage);
       await this.#assertProtectedPaths();
-      const current = await this.#readCurrent(true);
+      const current = await this.#readCurrent(true, storage);
       const mutation = operation(structuredClone(current.document));
       if (!mutation.changed) return structuredClone(mutation.value);
 
@@ -397,14 +424,15 @@ export class FileTaskRepository implements TaskRepository {
       );
       const nextBytes = serializeDocument(next);
       primaryTemp = this.#temporaryPath("primary");
-      await this.#writeTemp(primaryTemp, nextBytes);
+      await this.#writeTemp(primaryTemp, nextBytes, storage);
 
       if (current.bytes.byteLength > 0) {
         backupTemp = this.#temporaryPath("backup");
-        await this.#writeTemp(backupTemp, current.bytes);
+        await this.#writeTemp(backupTemp, current.bytes, storage);
         await this.#assertReplaceTarget(this.#backupPath, false);
         await this.#assertTempSource(backupTemp);
         await lock.assertOwner();
+        await this.#assertStorageIdentity(storage);
         await this.#fileSystem.rename(backupTemp, this.#backupPath);
         backupTemp = undefined;
       }
@@ -416,6 +444,7 @@ export class FileTaskRepository implements TaskRepository {
       }
       await this.#assertTempSource(primaryTemp);
       await lock.assertOwner();
+      await this.#assertStorageIdentity(storage);
       await this.#fileSystem.rename(primaryTemp, this.#primaryPath);
       primaryTemp = undefined;
       await this.#flushDirectoryBestEffort();
@@ -427,28 +456,34 @@ export class FileTaskRepository implements TaskRepository {
     }
   }
 
-  async #readCurrent(underLock: boolean): Promise<ReadFile> {
-    const piExists = await this.#prepareStorage(underLock);
-    if (!piExists) {
+  async #readCurrent(underLock: boolean, expectedStorage?: StorageIdentity): Promise<ReadFile> {
+    const storage = expectedStorage ?? (await this.#prepareStorage(underLock));
+    if (storage === undefined) {
       return underLock
         ? { document: emptyDocument(), bytes: Buffer.alloc(0) }
         : this.#readAfterObservedAbsence();
     }
+    await this.#assertStorageIdentity(storage);
     await this.#assertProtectedPaths();
     const primary = await this.#readDocument(this.#primaryPath, false);
+    await this.#assertStorageIdentity(storage);
     if (primary !== undefined) return primary;
     if (!underLock) return this.#readAfterObservedAbsence();
     if ((await this.#pathStat(this.#backupPath)) !== undefined) {
+      await this.#assertStorageIdentity(storage);
       throw new FileCorruptionError(this.#primaryPath, "primary is absent while a backup exists");
     }
+    await this.#assertStorageIdentity(storage);
     return { document: emptyDocument(), bytes: Buffer.alloc(0) };
   }
 
   async #readAfterObservedAbsence(): Promise<ReadFile> {
-    await this.#prepareStorage(true);
+    const storage = await this.#prepareStorage(true);
+    if (storage === undefined) throw new FileSafetyError(this.#piDir, "storage disappeared");
     const lock = await this.#acquireLock();
     try {
-      return await this.#readCurrent(true);
+      await this.#assertStorageIdentity(storage);
+      return await this.#readCurrent(true, storage);
     } finally {
       await lock.release();
     }
@@ -500,49 +535,76 @@ export class FileTaskRepository implements TaskRepository {
     }
   }
 
-  async #prepareStorage(create: boolean): Promise<boolean> {
-    try {
-      const [projectStat, canonicalProject] = await Promise.all([
-        this.#fileSystem.lstat(this.#projectDir),
-        this.#fileSystem.realpath(this.#projectDir),
-      ]);
-      if (
-        projectStat.isSymbolicLink() ||
-        !projectStat.isDirectory() ||
-        canonicalProject !== this.#projectDir
-      ) {
-        throw new FileSafetyError(
-          this.#projectDir,
-          "project path must be a real canonical directory",
-        );
-      }
-    } catch (error) {
-      if (error instanceof FileSafetyError) throw error;
-      throw new FileSafetyError(
-        this.#projectDir,
-        `cannot inspect project directory: ${String(error)}`,
-      );
+  async #prepareStorage(create: boolean): Promise<StorageIdentity | undefined> {
+    const project = await this.#captureDirectoryIdentity(this.#projectDir, true);
+    if (project === undefined) {
+      throw new FileSafetyError(this.#projectDir, "project directory does not exist");
     }
 
-    let piStat = await this.#pathStat(this.#piDir);
+    let pi = await this.#captureDirectoryIdentity(this.#piDir, false);
     let createdPiDirectory = false;
-    if (piStat === undefined && create) {
+    if (pi === undefined && create) {
       try {
         await this.#fileSystem.mkdir(this.#piDir, { mode: 0o700 });
         createdPiDirectory = true;
       } catch (error) {
         if (errorCode(error) !== "EEXIST") throw error;
       }
-      piStat = await this.#pathStat(this.#piDir);
+      pi = await this.#captureDirectoryIdentity(this.#piDir, true);
     }
-    if (piStat === undefined) return false;
-    if (piStat.isSymbolicLink()) {
-      throw new FileSafetyError(this.#piDir, "symbolic links are not allowed");
+    if (pi === undefined) {
+      await this.#assertDirectoryIdentity(project);
+      return undefined;
     }
-    if (!piStat.isDirectory()) throw new FileSafetyError(this.#piDir, "expected a directory");
     if (create) await setPrivateDirectoryMode(this.#fileSystem, this.#piDir);
     if (createdPiDirectory) await this.#flushDirectoryBestEffort(this.#projectDir);
-    return true;
+    await this.#assertDirectoryIdentity(project);
+    await this.#assertDirectoryIdentity(pi);
+    return { project, pi };
+  }
+
+  async #captureDirectoryIdentity(
+    path: string,
+    required: boolean,
+  ): Promise<DirectoryIdentity | undefined> {
+    let stat: FileStat | undefined;
+    try {
+      stat = await this.#pathStat(path);
+    } catch (error) {
+      throw new FileSafetyError(path, `cannot inspect directory: ${String(error)}`);
+    }
+    if (stat === undefined) {
+      if (required) throw new FileSafetyError(path, "directory does not exist");
+      return undefined;
+    }
+    if (stat.isSymbolicLink()) {
+      throw new FileSafetyError(path, "symbolic links are not allowed");
+    }
+    if (!stat.isDirectory()) throw new FileSafetyError(path, "expected a directory");
+
+    let canonical: string;
+    try {
+      canonical = await this.#fileSystem.realpath(path);
+    } catch (error) {
+      throw new FileSafetyError(path, `cannot resolve directory: ${String(error)}`);
+    }
+    if (canonical !== path) {
+      throw new FileSafetyError(path, "directory path must be real and canonical");
+    }
+    return { path, dev: stat.dev, ino: stat.ino };
+  }
+
+  async #assertDirectoryIdentity(expected: DirectoryIdentity): Promise<void> {
+    const current = await this.#captureDirectoryIdentity(expected.path, true);
+    if (current === undefined || current.dev !== expected.dev || current.ino !== expected.ino) {
+      throw new FileSafetyError(expected.path, "directory identity changed during transaction");
+    }
+  }
+
+  async #assertStorageIdentity(expected: StorageIdentity): Promise<void> {
+    await this.#assertDirectoryIdentity(expected.project);
+    await this.#assertDirectoryIdentity(expected.pi);
+    await this.#assertDirectoryIdentity(expected.project);
   }
 
   async #assertProtectedPaths(): Promise<void> {
@@ -610,7 +672,8 @@ export class FileTaskRepository implements TaskRepository {
     return join(this.#piDir, `.${TASK_FILE_NAME}.${purpose}.tmp-${token}`);
   }
 
-  async #writeTemp(path: string, bytes: Buffer): Promise<void> {
+  async #writeTemp(path: string, bytes: Buffer, storage: StorageIdentity): Promise<void> {
+    await this.#assertStorageIdentity(storage);
     const existing = await this.#pathStat(path);
     if (existing?.isSymbolicLink()) {
       throw new FileSafetyError(path, "symbolic links are not allowed for temporary files");
@@ -619,11 +682,13 @@ export class FileTaskRepository implements TaskRepository {
 
     let handle: OpenFile | undefined;
     try {
+      await this.#assertStorageIdentity(storage);
       handle = await this.#fileSystem.open(
         path,
         constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | NO_FOLLOW,
         0o600,
       );
+      await this.#assertStorageIdentity(storage);
       await handle.writeFile(bytes);
       await handle.sync();
     } catch (error) {
@@ -636,22 +701,30 @@ export class FileTaskRepository implements TaskRepository {
     }
   }
 
-  async #copyToTemp(sourcePath: string, destinationPath: string): Promise<void> {
+  async #copyToTemp(
+    sourcePath: string,
+    destinationPath: string,
+    storage: StorageIdentity,
+  ): Promise<void> {
+    await this.#assertStorageIdentity(storage);
     await this.#assertTempSource(sourcePath);
     await this.#assertAbsentTarget(destinationPath);
     let source: OpenFile | undefined;
     let destination: OpenFile | undefined;
     try {
+      await this.#assertStorageIdentity(storage);
       source = await this.#fileSystem.open(sourcePath, constants.O_RDONLY | NO_FOLLOW);
       const sourceStat = await source.stat();
       if (!sourceStat.isFile()) {
         throw new FileSafetyError(sourcePath, "expected a regular file");
       }
+      await this.#assertStorageIdentity(storage);
       destination = await this.#fileSystem.open(
         destinationPath,
         constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | NO_FOLLOW,
         0o600,
       );
+      await this.#assertStorageIdentity(storage);
       const buffer = Buffer.allocUnsafe(64 * 1024);
       let position = 0;
       while (position < sourceStat.size) {

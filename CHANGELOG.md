@@ -14,6 +14,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Durable version-1 project storage with session binding, trust checks, atomic updates, backups, locks, corruption diagnostics, and explicit repair.
 - Per-session process leases and dispatch barriers with exact lifecycle correlation, quarantine of ambiguous delivery, and evidence-based reload recovery.
 - Pi tools `CronCreate`, `CronList`, `CronDelete`, and `ScheduleWakeup`; the `/loop` command; compact redacted rendering; footer status; and a bundled loop skill.
-- Release documentation, Node 20/22/24 CI, package allowlist/install/import smoke coverage, and local validation scripts.
+- Release documentation, Node 22.19/24 CI, package allowlist/install/Pi extension-load smoke coverage, and local validation scripts.
 
 [0.1.0]: https://github.com/jparr721/pi-loop/releases/tag/v0.1.0

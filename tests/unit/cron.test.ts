@@ -129,9 +129,9 @@ describe("compatibility jitter", () => {
   });
 
   it("uses negative offsets through 90 seconds only for eligible one-shots", () => {
-    const onHour = Date.parse("2025-01-01T10:00:00.000Z");
-    const onHalfHour = Date.parse("2025-01-01T10:30:00.000Z");
-    const otherMinute = Date.parse("2025-01-01T10:29:00.000Z");
+    const onHour = new Date(2025, 0, 1, 10, 0).getTime();
+    const onHalfHour = new Date(2025, 0, 1, 10, 30).getTime();
+    const otherMinute = new Date(2025, 0, 1, 10, 29).getTime();
 
     expect(jitterFor("00000000", false, onHour, onHour)).toBe(-13_993);
     expect(jitterFor("00000000", false, onHalfHour, onHalfHour)).toBe(-13_993);
