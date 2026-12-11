@@ -9,10 +9,10 @@
 
 Pi packages execute code with the same system access as Pi. Review this repository, especially `src/index.ts`, `src/pi/`, `src/scheduler/`, and `skills/loop/SKILL.md`, before installing it.
 
-Install the pinned v0.1.0 tag:
+Install the pinned v0.1.1 tag:
 
 ```bash
-pi install git:github.com/jparr721/pi-loop@v0.1.0
+pi install git:github.com/jparr721/pi-loop@v0.1.1
 ```
 
 Pinned Git packages are not advanced by `pi update --extensions`. To update, inspect the new tag or commit and install that explicit ref:
@@ -24,7 +24,7 @@ pi install git:github.com/jparr721/pi-loop@NEW_TAG_OR_COMMIT
 Remove the configured package with:
 
 ```bash
-pi remove git:github.com/jparr721/pi-loop@v0.1.0
+pi remove git:github.com/jparr721/pi-loop@v0.1.1
 ```
 
 `pi uninstall` is an alias for `pi remove`.

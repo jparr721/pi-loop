@@ -115,6 +115,7 @@ async function fixture(
     trusted?: boolean;
     hasUI?: boolean;
     sessionFileExists?: boolean;
+    sessionDirExists?: boolean;
   } = {},
 ): Promise<Fixture> {
   const root = join(tmpdir(), `pi-loop-contract-${randomUUID()}`);
@@ -122,8 +123,14 @@ async function fixture(
   const agentDir = join(root, "agent");
   await mkdir(projectDir, { recursive: true });
   await mkdir(agentDir, { recursive: true });
-  const sessionFile = options.persisted === false ? undefined : join(root, "session.jsonl");
-  if (sessionFile !== undefined && options.sessionFileExists !== false) {
+  const sessionFile =
+    options.persisted === false
+      ? undefined
+      : options.sessionDirExists === false
+        ? join(root, "sessions", "--project--", "session.jsonl")
+        : join(root, "session.jsonl");
+  const fileOnDisk = options.sessionFileExists !== false && options.sessionDirExists !== false;
+  if (sessionFile !== undefined && fileOnDisk) {
     await writeFile(sessionFile, "", "utf8");
   }
   roots.push(root);
@@ -293,6 +300,16 @@ describe.sequential("Pi extension contract", () => {
     await start(value);
 
     await command(value, "5m fresh persisted loop");
+    expect(value.api.sent).toHaveLength(1);
+    expect(resultJobs(await execute(value, "CronList", {}))[0]?.durable).toBe(true);
+    await shutdown(value);
+  });
+
+  it("starts a fresh persisted session before Pi creates its session directory", async () => {
+    const value = await fixture({ sessionDirExists: false });
+    await start(value);
+
+    await command(value, "5m fresh loop in an unsaved session");
     expect(value.api.sent).toHaveLength(1);
     expect(resultJobs(await execute(value, "CronList", {}))[0]?.durable).toBe(true);
     await shutdown(value);
