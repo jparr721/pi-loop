@@ -151,9 +151,33 @@ function errorCode(error: unknown): string | undefined {
   return typeof error.code === "string" ? error.code : undefined;
 }
 
+/**
+ * Canonicalizes an absolute directory path without requiring it to exist.
+ *
+ * Pi names a new session's file before it creates the session directory, so a
+ * brand-new session legitimately points below a directory that does not exist
+ * yet. Walk up to the nearest existing ancestor, canonicalize that, then rejoin
+ * the absent components; the session file itself is checked by the caller.
+ */
+async function canonicalizeDirectory(path: string): Promise<string> {
+  const absent: string[] = [];
+  let candidate = path;
+  for (;;) {
+    try {
+      await lstat(candidate);
+      return join(await realpath(candidate), ...absent);
+    } catch (error) {
+      if (errorCode(error) !== "ENOENT") throw error;
+      const parent = dirname(candidate);
+      if (parent === candidate) throw error;
+      absent.unshift(basename(candidate));
+      candidate = parent;
+    }
+  }
+}
+
 async function canonicalSessionFile(path: string): Promise<string> {
-  const canonicalParent = await realpath(dirname(path));
-  const canonicalPath = join(canonicalParent, basename(path));
+  const canonicalPath = join(await canonicalizeDirectory(dirname(path)), basename(path));
   let stat: Stats;
   try {
     stat = await lstat(canonicalPath);
